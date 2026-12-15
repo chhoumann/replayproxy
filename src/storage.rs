@@ -586,7 +586,7 @@ fn open_connection(path: &Path) -> anyhow::Result<Connection> {
 
 fn migrate(conn: &mut Connection) -> anyhow::Result<()> {
     let user_version: i32 = conn
-        .query_row("PRAGMA user_version;", [], |row| row.get(0))
+        .pragma_query_one(None, "user_version")
         .context("read PRAGMA user_version")?;
 
     match user_version {
@@ -3297,9 +3297,7 @@ max_age_hours = 1
 
         let storage = Storage::open(db_path).unwrap();
         let conn = rusqlite::Connection::open(storage.db_path()).unwrap();
-        let user_version: i64 = conn
-            .query_row("PRAGMA user_version;", [], |row| row.get(0))
-            .unwrap();
+        let user_version: i64 = conn.pragma_query_one(None, "user_version").unwrap();
         assert_eq!(user_version, 7);
 
         let query_norm: String = conn
@@ -3395,9 +3393,7 @@ max_age_hours = 1
 
         let storage = Storage::open(db_path).unwrap();
         let conn = rusqlite::Connection::open(storage.db_path()).unwrap();
-        let user_version: i64 = conn
-            .query_row("PRAGMA user_version;", [], |row| row.get(0))
-            .unwrap();
+        let user_version: i64 = conn.pragma_query_one(None, "user_version").unwrap();
         assert_eq!(user_version, 7);
 
         let chunk_table_exists: i64 = conn
@@ -3473,9 +3469,7 @@ max_age_hours = 1
 
         let storage = Storage::open(db_path).unwrap();
         let conn = rusqlite::Connection::open(storage.db_path()).unwrap();
-        let user_version: i64 = conn
-            .query_row("PRAGMA user_version;", [], |row| row.get(0))
-            .unwrap();
+        let user_version: i64 = conn.pragma_query_one(None, "user_version").unwrap();
         assert_eq!(user_version, 7);
 
         let websocket_frame_table_exists: i64 = conn
@@ -3578,9 +3572,7 @@ max_age_hours = 1
 
         let storage = Storage::open(db_path).unwrap();
         let conn = rusqlite::Connection::open(storage.db_path()).unwrap();
-        let user_version: i64 = conn
-            .query_row("PRAGMA user_version;", [], |row| row.get(0))
-            .unwrap();
+        let user_version: i64 = conn.pragma_query_one(None, "user_version").unwrap();
         assert_eq!(user_version, 7);
 
         let query_norm: String = conn
@@ -3726,9 +3718,7 @@ max_age_hours = 1
 
         let storage = Storage::open(db_path).unwrap();
         let conn = rusqlite::Connection::open(storage.db_path()).unwrap();
-        let user_version: i64 = conn
-            .query_row("PRAGMA user_version;", [], |row| row.get(0))
-            .unwrap();
+        let user_version: i64 = conn.pragma_query_one(None, "user_version").unwrap();
         assert_eq!(user_version, 7);
 
         let fingerprint_count: i64 = conn
@@ -3864,9 +3854,7 @@ max_age_hours = 1
 
         let storage = Storage::open(db_path).unwrap();
         let conn = rusqlite::Connection::open(storage.db_path()).unwrap();
-        let user_version: i64 = conn
-            .query_row("PRAGMA user_version;", [], |row| row.get(0))
-            .unwrap();
+        let user_version: i64 = conn.pragma_query_one(None, "user_version").unwrap();
         assert_eq!(user_version, 7);
 
         let index_rows: i64 = conn

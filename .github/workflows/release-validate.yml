@@ -39,23 +39,14 @@ jobs:
             target: x86_64-unknown-linux-gnu
           - runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
-          - runner: macos-14
+          - runner: macos-26-intel
             target: x86_64-apple-darwin
-          - runner: macos-14
+          - runner: macos-26
             target: aarch64-apple-darwin
+    env:
+      RELEASE_TAG: ${{ github.event.release.tag_name || github.event.workflow_run.head_branch || inputs.tag }}
+      TARGET: ${{ matrix.target }}
     steps:
-      - name: Resolve release tag
-        id: meta
-        shell: bash
-        run: |
-          set -euo pipefail
-          tag="${{ github.event.release.tag_name || github.event.workflow_run.head_branch || inputs.tag || '' }}"
-          if [ -z "${tag}" ]; then
-            echo "release tag is required"
-            exit 1
-          fi
-          echo "tag=${tag}" >> "${GITHUB_OUTPUT}"
-
       - name: Download release assets
         env:
           GH_TOKEN: ${{ github.token }}
@@ -63,8 +54,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          tag="${{ steps.meta.outputs.tag }}"
-          target="${{ matrix.target }}"
+          tag="${RELEASE_TAG}"
+          target="${TARGET}"
+          [[ "${tag}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]] || exit 1
           mkdir -p dist
           for attempt in 1 2 3 4 5 6; do
             if gh release download "${tag}" \
@@ -89,7 +81,7 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          artifact="replayproxy-${{ steps.meta.outputs.tag }}-${{ matrix.target }}.tar.gz"
+          artifact="replayproxy-${RELEASE_TAG}-${TARGET}.tar.gz"
           expected="$(awk -v name="${artifact}" '$2 == name {print $1}' SHA256SUMS)"
           if [ -z "${expected}" ]; then
             echo "missing checksum entry for ${artifact}"
@@ -111,17 +103,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          artifact="dist/replayproxy-${{ steps.meta.outputs.tag }}-${{ matrix.target }}.tar.gz"
+          artifact="dist/replayproxy-${RELEASE_TAG}-${TARGET}.tar.gz"
           mkdir -p smoke
           tar -xzf "${artifact}" -C smoke
           chmod +x smoke/replayproxy
-          if [ "${{ matrix.target }}" = "x86_64-apple-darwin" ]; then
-            sudo softwareupdate --install-rosetta --agree-to-license || true
-            arch -x86_64 smoke/replayproxy --help >/dev/null
-            arch -x86_64 smoke/replayproxy preset list >/dev/null
-            arch -x86_64 smoke/replayproxy serve --help >/dev/null
-          else
-            smoke/replayproxy --help >/dev/null
-            smoke/replayproxy preset list >/dev/null
-            smoke/replayproxy serve --help >/dev/null
-          fi
+          [[ "$(smoke/replayproxy --version)" == "replayproxy ${RELEASE_TAG#v}" ]]
+          smoke/replayproxy --help >/dev/null
+          smoke/replayproxy preset list >/dev/null
+          smoke/replayproxy serve --help >/dev/null

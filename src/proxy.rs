@@ -19,9 +19,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use bytes::Bytes;
 use futures_util::{SinkExt as _, StreamExt as _};
 use http_body_util::{BodyExt as _, Full, combinators::BoxBody};
+use hyper::body::Bytes;
 use hyper::{
     Method, Request, Response, StatusCode, Uri,
     body::{Frame, Incoming},
@@ -48,7 +48,7 @@ use serde_json_path::JsonPath;
 use tokio::sync::mpsc;
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::{Mutex as AsyncMutex, oneshot},
+    sync::{Mutex as AsyncMutex, oneshot, watch},
     time::{Instant as TokioInstant, MissedTickBehavior, Sleep},
 };
 use tokio_rustls::TlsAcceptor;
@@ -63,7 +63,7 @@ use crate::{
     config::{
         BodyOversizePolicy, CacheMissPolicy, Config, GrpcConfig, QueryMatchMode, RateLimitConfig,
         RedactConfig, RequestUrlLogMode, RouteMatchConfig, RouteMode, StreamingConfig,
-        TransformConfig, TransformOversizeBehavior, WebSocketConfig, WebSocketRecordingMode,
+        TransformConfig, TransformOversizeBehavior, WebSocketRecordingMode,
         grpc_match_field_to_json_path,
     },
     matching,
@@ -84,6 +84,7 @@ const REDACTION_PLACEHOLDER: &str = "[REDACTED]";
 const SUBSET_QUERY_CANDIDATE_LIMIT: usize = 4096;
 const ADMIN_RECORDINGS_DEFAULT_LIMIT: usize = 100;
 const ADMIN_API_TOKEN_HEADER: &str = "x-replayproxy-admin-token";
+#[cfg(feature = "watch")]
 const CONFIG_WATCH_DEBOUNCE_WINDOW: Duration = Duration::from_millis(250);
 const DURATION_HISTOGRAM_BUCKETS: [(&str, u64); 12] = [
     ("0.001", 1_000),
@@ -141,7 +142,6 @@ impl ProxyHandle {
 }
 
 pub async fn serve(config: &Config) -> anyhow::Result<ProxyHandle> {
-    ensure_rustls_crypto_provider()?;
     validate_tls_ca_material(config)?;
 
     let listener = TcpListener::bind(config.proxy.listen)
@@ -275,6 +275,9 @@ pub async fn serve(config: &Config) -> anyhow::Result<ProxyHandle> {
                 }
             }
         }
+        // A relay holds its receiver through the final SQLite write, even on peer close.
+        state.websocket_shutdown.send_replace(true);
+        state.websocket_shutdown.closed().await;
     });
 
     let (admin_shutdown_tx, admin_join) = if let Some(admin_listener) = admin_listener {
@@ -431,24 +434,9 @@ async fn run_retention_prune_tick(session_manager: &SessionManager, status: &Arc
     }
 }
 
-fn ensure_rustls_crypto_provider() -> anyhow::Result<()> {
-    if rustls::crypto::CryptoProvider::get_default().is_some() {
-        return Ok(());
-    }
-
-    if rustls::crypto::ring::default_provider()
-        .install_default()
-        .is_err()
-        && rustls::crypto::CryptoProvider::get_default().is_none()
-    {
-        return Err(anyhow::anyhow!("install rustls ring crypto provider"));
-    }
-    Ok(())
-}
-
 fn build_proxy_https_connector() -> anyhow::Result<ProxyHttpsConnector> {
     let connector = HttpsConnectorBuilder::new()
-        .with_native_roots()
+        .with_provider_and_native_roots(rustls::crypto::aws_lc_rs::default_provider())
         .map_err(|err| anyhow::anyhow!("load native TLS root certificates: {err}"))?
         .https_or_http()
         .enable_http1()
@@ -594,7 +582,7 @@ struct ProxyRoute {
     body_oversize: BodyOversizePolicy,
     match_config: Option<RouteMatchConfig>,
     streaming: Option<StreamingConfig>,
-    websocket: Option<WebSocketConfig>,
+    websocket_mode: Option<WebSocketRecordingMode>,
     grpc: Option<RouteGrpcDescriptors>,
     rate_limit: Option<RouteRateLimit>,
     // Consumed by upcoming redaction storage steps.
@@ -643,8 +631,26 @@ struct RouteGrpcDescriptors {
     match_json_paths: Vec<String>,
     proto_files: Vec<LoadedGrpcProtoFile>,
     #[cfg(feature = "grpc")]
-    descriptor_sets: Vec<Arc<[u8]>>,
+    descriptor_sets: Vec<GrpcDescriptorSet>,
 }
+
+#[cfg(feature = "grpc")]
+#[derive(Debug, Clone)]
+struct GrpcDescriptorSet {
+    bytes: Arc<[u8]>,
+    pool: DescriptorPool,
+}
+
+#[cfg(feature = "grpc")]
+impl PartialEq for GrpcDescriptorSet {
+    fn eq(&self, other: &Self) -> bool {
+        // DescriptorPool equality uses allocation identity, which changes on reload.
+        self.bytes == other.bytes
+    }
+}
+
+#[cfg(feature = "grpc")]
+impl Eq for GrpcDescriptorSet {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LoadedGrpcProtoFile {
@@ -894,7 +900,10 @@ impl ProxyRuntimeConfig {
                 body_oversize: route.body_oversize.unwrap_or(BodyOversizePolicy::Error),
                 match_config: route.match_.clone(),
                 streaming: route.streaming.clone(),
-                websocket: route.websocket.clone(),
+                websocket_mode: route.websocket.as_ref().map(|ws| {
+                    ws.recording_mode
+                        .unwrap_or(WebSocketRecordingMode::Bidirectional)
+                }),
                 grpc: load_route_grpc_descriptors(
                     &route_ref,
                     route.grpc.as_ref(),
@@ -966,7 +975,6 @@ fn load_route_grpc_descriptors(
     };
 
     let mut proto_files = Vec::with_capacity(grpc.proto_files.len());
-    let mut proto_source_paths = Vec::new();
     for proto_file in &grpc.proto_files {
         if proto_file.as_os_str().is_empty() {
             anyhow::bail!("{route_ref}: `routes.grpc.proto_files` entries must not be empty");
@@ -986,18 +994,12 @@ fn load_route_grpc_descriptors(
             );
         }
 
-        let is_proto_source = proto_file_extension_is_proto(resolved_path.as_path());
         proto_files.push(LoadedGrpcProtoFile {
-            path: resolved_path.clone(),
+            path: resolved_path,
             descriptor_bytes: Arc::from(descriptor_bytes),
         });
-
-        if is_proto_source {
-            proto_source_paths.push(resolved_path);
-        }
     }
 
-    validate_grpc_proto_sources(route_ref, &proto_source_paths, config_source_path)?;
     let match_json_paths = grpc
         .match_fields
         .iter()
@@ -1005,12 +1007,7 @@ fn load_route_grpc_descriptors(
         .collect();
 
     #[cfg(feature = "grpc")]
-    let descriptor_sets = load_grpc_descriptor_sets(
-        route_ref,
-        &proto_files,
-        &proto_source_paths,
-        config_source_path,
-    )?;
+    let descriptor_sets = load_grpc_descriptor_sets(route_ref, &proto_files, config_source_path)?;
 
     #[cfg(not(feature = "grpc"))]
     if !grpc.match_fields.is_empty() {
@@ -1029,48 +1026,33 @@ fn load_route_grpc_descriptors(
     }))
 }
 
-fn validate_grpc_proto_sources(
-    route_ref: &str,
-    proto_source_paths: &[PathBuf],
-    config_source_path: Option<&Path>,
-) -> anyhow::Result<()> {
-    if proto_source_paths.is_empty() {
-        return Ok(());
-    }
-
-    let include_paths = grpc_proto_include_paths(proto_source_paths, config_source_path);
-    protox::compile(
-        proto_source_paths.iter().map(PathBuf::as_path),
-        include_paths.iter().map(PathBuf::as_path),
-    )
-    .map_err(|err| {
-        anyhow::anyhow!("{route_ref}: compile `routes.grpc.proto_files` .proto descriptors: {err}")
-    })?;
-
-    Ok(())
-}
-
 #[cfg(feature = "grpc")]
 fn load_grpc_descriptor_sets(
     route_ref: &str,
     proto_files: &[LoadedGrpcProtoFile],
-    proto_source_paths: &[PathBuf],
     config_source_path: Option<&Path>,
-) -> anyhow::Result<Vec<Arc<[u8]>>> {
+) -> anyhow::Result<Vec<GrpcDescriptorSet>> {
     let mut descriptor_sets = Vec::new();
+    let proto_source_paths: Vec<_> = proto_files
+        .iter()
+        .filter(|file| proto_file_extension_is_proto(&file.path))
+        .map(|file| file.path.as_path())
+        .collect();
 
     if !proto_source_paths.is_empty() {
-        let include_paths = grpc_proto_include_paths(proto_source_paths, config_source_path);
+        let include_paths = grpc_proto_include_paths(&proto_source_paths, config_source_path);
         let compiled_descriptor_set = protox::compile(
-            proto_source_paths.iter().map(PathBuf::as_path),
+            proto_source_paths,
             include_paths.iter().map(PathBuf::as_path),
         )
         .map_err(|err| {
             anyhow::anyhow!(
-                "{route_ref}: compile `routes.grpc.proto_files` descriptors for runtime decode: {err}"
+                "{route_ref}: compile `routes.grpc.proto_files` .proto descriptors: {err}"
             )
         })?;
-        descriptor_sets.push(Arc::from(compiled_descriptor_set.encode_to_vec()));
+        let bytes = Arc::from(compiled_descriptor_set.encode_to_vec());
+        let pool = DescriptorPool::from_file_descriptor_set(compiled_descriptor_set)?;
+        descriptor_sets.push(GrpcDescriptorSet { bytes, pool });
     }
 
     for proto_file in proto_files {
@@ -1078,20 +1060,24 @@ fn load_grpc_descriptor_sets(
             continue;
         }
 
-        DescriptorPool::decode(proto_file.descriptor_bytes.as_ref()).map_err(|err| {
+        let pool = DescriptorPool::decode(proto_file.descriptor_bytes.as_ref()).map_err(|err| {
             anyhow::anyhow!(
                 "{route_ref}: decode `routes.grpc.proto_files` descriptor set {}: {err}",
                 proto_file.path.display()
             )
         })?;
-        descriptor_sets.push(Arc::clone(&proto_file.descriptor_bytes));
+        descriptor_sets.push(GrpcDescriptorSet {
+            bytes: Arc::clone(&proto_file.descriptor_bytes),
+            pool,
+        });
     }
 
     Ok(descriptor_sets)
 }
 
+#[cfg(feature = "grpc")]
 fn grpc_proto_include_paths(
-    proto_source_paths: &[PathBuf],
+    proto_source_paths: &[&Path],
     config_source_path: Option<&Path>,
 ) -> Vec<PathBuf> {
     let mut include_paths = Vec::new();
@@ -1113,6 +1099,7 @@ fn grpc_proto_include_paths(
     include_paths
 }
 
+#[cfg(feature = "grpc")]
 fn proto_file_extension_is_proto(path: &Path) -> bool {
     path.extension()
         .and_then(OsStr::to_str)
@@ -1709,11 +1696,11 @@ impl RuntimeStatus {
     }
 
     fn decrement_active_connections(&self) {
-        let _ =
-            self.active_connections
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-                    value.checked_sub(1)
-                });
+        let _ = self
+            .active_connections
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                value.checked_sub(1)
+            });
     }
 
     fn set_active_session_recordings_total(&self, total: u64) {
@@ -1733,7 +1720,7 @@ impl RuntimeStatus {
     }
 
     fn decrement_active_session_recordings_total(&self) {
-        let _ = self.active_session_recordings_total.fetch_update(
+        let _ = self.active_session_recordings_total.try_update(
             Ordering::Relaxed,
             Ordering::Relaxed,
             |value| value.checked_sub(1),
@@ -1885,6 +1872,7 @@ fn proxy_route_configs_equal(current: &ProxyRoute, next: &ProxyRoute) -> bool {
         && current.body_oversize == next.body_oversize
         && route_match_configs_equal(current.match_config.as_ref(), next.match_config.as_ref())
         && streaming_configs_equal(current.streaming.as_ref(), next.streaming.as_ref())
+        && current.websocket_mode == next.websocket_mode
         && current.grpc == next.grpc
         && rate_limit_configs_equal(current.rate_limit.as_ref(), next.rate_limit.as_ref())
         && redact_configs_equal(current.redact.as_ref(), next.redact.as_ref())
@@ -2054,10 +2042,9 @@ fn spawn_config_watcher(
         .to_path_buf();
     let watched_source_path = absolute_watch_path(&source_path);
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<notify::Result<notify::Event>>();
-    let mut watcher = notify::recommended_watcher(move |event| {
-        let _ = event_tx.send(event);
-    })
-    .map_err(|err| anyhow::anyhow!("create config watcher for {}: {err}", source_path.display()))?;
+    let mut watcher = notify::recommended_watcher(event_tx).map_err(|err| {
+        anyhow::anyhow!("create config watcher for {}: {err}", source_path.display())
+    })?;
     watcher
         .watch(&watch_root, RecursiveMode::NonRecursive)
         .map_err(|err| {
@@ -2209,6 +2196,7 @@ fn absolute_watch_path(path: &std::path::Path) -> PathBuf {
 
 #[derive(Debug)]
 struct ProxyState {
+    websocket_shutdown: watch::Sender<bool>,
     runtime_config: Arc<RwLock<ProxyRuntimeConfig>>,
     client: HttpClient,
     h2_upstream_client: HttpClient,
@@ -2239,6 +2227,7 @@ impl ProxyState {
         record_rate_limiters: Arc<RecordRateLimiterRegistry>,
     ) -> Self {
         Self {
+            websocket_shutdown: watch::Sender::new(false),
             runtime_config,
             client,
             h2_upstream_client,
@@ -2318,7 +2307,7 @@ fn unmatched_fallback_route(mode: RouteMode) -> ProxyRoute {
         body_oversize: BodyOversizePolicy::Error,
         match_config: None,
         streaming: None,
-        websocket: None,
+        websocket_mode: None,
         grpc: None,
         rate_limit: None,
         redact: None,
@@ -2698,7 +2687,7 @@ fn grpc_decode_request_body_as_json(
 ) -> anyhow::Result<Vec<u8>> {
     let (service_name, method_name) = grpc_path_service_and_method(uri.path())
         .ok_or_else(|| anyhow::anyhow!("parse gRPC method path `{}`", uri.path()))?;
-    let input_message = grpc_find_input_message_descriptor(grpc, service_name, method_name)?
+    let input_message = grpc_find_input_message_descriptor(grpc, service_name, method_name)
         .ok_or_else(|| {
             anyhow::anyhow!(
                 "gRPC method `{service_name}/{method_name}` not found in configured descriptors"
@@ -2742,21 +2731,19 @@ fn grpc_find_input_message_descriptor(
     grpc: &RouteGrpcDescriptors,
     service_name: &str,
     method_name: &str,
-) -> anyhow::Result<Option<MessageDescriptor>> {
+) -> Option<MessageDescriptor> {
     for descriptor_set in &grpc.descriptor_sets {
-        let descriptor_pool = DescriptorPool::decode(descriptor_set.as_ref())
-            .map_err(|err| anyhow::anyhow!("decode gRPC descriptor set: {err}"))?;
-        let Some(service_descriptor) = descriptor_pool.get_service_by_name(service_name) else {
+        let Some(service_descriptor) = descriptor_set.pool.get_service_by_name(service_name) else {
             continue;
         };
         if let Some(method_descriptor) = service_descriptor
             .methods()
             .find(|descriptor| descriptor.name() == method_name)
         {
-            return Ok(Some(method_descriptor.input()));
+            return Some(method_descriptor.input());
         }
     }
-    Ok(None)
+    None
 }
 
 #[cfg(feature = "grpc")]
@@ -2927,12 +2914,9 @@ async fn proxy_handler(
         }
     }
 
-    if route.websocket.is_some() && is_websocket_upgrade_request(&req) {
-        let websocket_recording_mode = route
-            .websocket
-            .as_ref()
-            .and_then(|websocket| websocket.recording_mode)
-            .unwrap_or(WebSocketRecordingMode::Bidirectional);
+    if let Some(websocket_recording_mode) = route.websocket_mode
+        && is_websocket_upgrade_request(&req)
+    {
         let preserve_websocket_timing = route
             .streaming
             .as_ref()
@@ -3141,6 +3125,8 @@ async fn proxy_handler(
         let (mut parts, body) = req.into_parts();
         parts.uri = upstream_uri.clone();
         set_host_header(&mut parts.headers, &upstream_uri);
+        // The relay decodes frames on both legs and does not implement extensions.
+        parts.headers.remove(header::SEC_WEBSOCKET_EXTENSIONS);
         parts.headers.remove("proxy-connection");
         let upstream_req = Request::from_parts(parts, boxed_incoming(body));
 
@@ -3235,12 +3221,14 @@ async fn proxy_handler(
                 };
 
             let upstream_on_upgrade = hyper::upgrade::on(&mut upstream_res);
+            let shutdown = state.websocket_shutdown.subscribe();
             let websocket_route_ref = route.route_ref.clone();
             tokio::spawn(async move {
                 if let Err(err) = tunnel_websocket_upgraded_connections(
                     client_on_upgrade,
                     upstream_on_upgrade,
                     websocket_recording_target,
+                    shutdown,
                 )
                 .await
                 {
@@ -4283,6 +4271,9 @@ fn websocket_handshake_response_from_recording(
         };
         response.headers_mut().append(header_name, header_value);
     }
+    response
+        .headers_mut()
+        .remove(header::SEC_WEBSOCKET_EXTENSIONS);
     response.headers_mut().remove("proxy-connection");
     if response.status() == StatusCode::SWITCHING_PROTOCOLS
         && let Some(client_key) = request_headers
@@ -4561,6 +4552,37 @@ async fn tunnel_websocket_upgraded_connections(
     client_on_upgrade: hyper::upgrade::OnUpgrade,
     upstream_on_upgrade: hyper::upgrade::OnUpgrade,
     websocket_recording: Option<WebSocketRecordingTarget>,
+    mut shutdown: watch::Receiver<bool>,
+) -> anyhow::Result<()> {
+    let recording_mode = websocket_recording
+        .as_ref()
+        .map(|recording| recording.recording_mode);
+    let mut recorded_frames = Vec::new();
+    let result = tokio::select! {
+        _ = shutdown.wait_for(|stopping| *stopping) => Ok(()),
+        result = relay_websocket_frames(client_on_upgrade, upstream_on_upgrade, recording_mode, &mut recorded_frames) => result,
+    };
+
+    if let Some(websocket_recording) = websocket_recording
+        && let Err(err) = websocket_recording
+            .storage
+            .insert_websocket_frames(websocket_recording.recording_id, recorded_frames)
+            .await
+    {
+        tracing::debug!(
+            recording_id = websocket_recording.recording_id,
+            "failed to persist websocket frames: {err}",
+        );
+    }
+
+    result
+}
+
+async fn relay_websocket_frames(
+    client_on_upgrade: hyper::upgrade::OnUpgrade,
+    upstream_on_upgrade: hyper::upgrade::OnUpgrade,
+    recording_mode: Option<WebSocketRecordingMode>,
+    recorded_frames: &mut Vec<WebSocketFrame>,
 ) -> anyhow::Result<()> {
     let client_upgraded = client_on_upgrade
         .await
@@ -4581,10 +4603,6 @@ async fn tunnel_websocket_upgraded_connections(
     )
     .await;
 
-    let recording_mode = websocket_recording
-        .as_ref()
-        .map(|recording| recording.recording_mode);
-    let mut recorded_frames = Vec::new();
     let mut next_frame_index: u32 = 0;
     let websocket_started_at = Instant::now();
     let mut relay_error: Option<anyhow::Error> = None;
@@ -4604,7 +4622,7 @@ async fn tunnel_websocket_upgraded_connections(
                     }
                 };
                 maybe_record_websocket_message(
-                    &mut recorded_frames,
+                    recorded_frames,
                     &mut next_frame_index,
                     recording_mode,
                     WebSocketFrameDirection::ClientToServer,
@@ -4636,7 +4654,7 @@ async fn tunnel_websocket_upgraded_connections(
                     }
                 };
                 maybe_record_websocket_message(
-                    &mut recorded_frames,
+                    recorded_frames,
                     &mut next_frame_index,
                     recording_mode,
                     WebSocketFrameDirection::ServerToClient,
@@ -4656,18 +4674,6 @@ async fn tunnel_websocket_upgraded_connections(
                 }
             }
         }
-    }
-
-    if let Some(websocket_recording) = websocket_recording
-        && let Err(err) = websocket_recording
-            .storage
-            .insert_websocket_frames(websocket_recording.recording_id, recorded_frames)
-            .await
-    {
-        tracing::debug!(
-            recording_id = websocket_recording.recording_id,
-            "failed to persist websocket frames: {err}",
-        );
     }
 
     if let Some(relay_error) = relay_error {
@@ -5048,10 +5054,13 @@ fn normalize_tunneled_https_request(
 fn build_leaf_tls_acceptor(leaf: &ca::LeafCertMaterial) -> anyhow::Result<TlsAcceptor> {
     let cert_chain = vec![CertificateDer::from(leaf.cert_der.clone())];
     let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf.key_der.clone()));
-    let mut config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(cert_chain, private_key)
-        .map_err(|err| anyhow::anyhow!("build TLS server certificate: {err}"))?;
+    let mut config = rustls::ServerConfig::builder_with_provider(
+        rustls::crypto::aws_lc_rs::default_provider().into(),
+    )
+    .with_safe_default_protocol_versions()?
+    .with_no_client_auth()
+    .with_single_cert(cert_chain, private_key)
+    .map_err(|err| anyhow::anyhow!("build TLS server certificate: {err}"))?;
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(TlsAcceptor::from(Arc::new(config)))
 }
@@ -7028,7 +7037,7 @@ mod tests {
             body_oversize: BodyOversizePolicy::Error,
             match_config: None,
             streaming: None,
-            websocket: None,
+            websocket_mode: None,
             grpc: None,
             rate_limit: None,
             redact: None,
@@ -7703,7 +7712,7 @@ proto_files = ["protos/missing.proto"]
     }
 
     #[test]
-    fn runtime_config_fails_fast_when_grpc_proto_file_is_invalid() {
+    fn runtime_config_validates_grpc_proto_syntax_only_with_grpc() {
         let temp_dir = tempfile::tempdir().expect("tempdir should be created");
         let protos_dir = temp_dir.path().join("protos");
         fs::create_dir_all(&protos_dir).expect("proto dir should be created");
@@ -7737,21 +7746,27 @@ proto_files = ["protos/invalid.proto"]
         .expect("config should be written");
 
         let config = Config::from_path(&config_path).expect("config should parse");
-        let err = super::ProxyRuntimeConfig::from_config(&config)
-            .expect_err("invalid proto file should fail fast");
-        let message = err.to_string();
-        assert!(
-            message.contains("routes[0] (grpc-route)"),
-            "unexpected error: {message}"
-        );
-        assert!(
-            message.contains("routes.grpc.proto_files"),
-            "unexpected error: {message}"
-        );
-        assert!(
-            message.contains("proto descriptors"),
-            "unexpected error: {message}"
-        );
+        let result = super::ProxyRuntimeConfig::from_config(&config);
+        #[cfg(not(feature = "grpc"))]
+        result.expect("opaque matching should not compile .proto sources");
+
+        #[cfg(feature = "grpc")]
+        {
+            let err = result.expect_err("invalid proto file should fail fast");
+            let message = err.to_string();
+            assert!(
+                message.contains("routes[0] (grpc-route)"),
+                "unexpected error: {message}"
+            );
+            assert!(
+                message.contains("routes.grpc.proto_files"),
+                "unexpected error: {message}"
+            );
+            assert!(
+                message.contains("proto descriptors"),
+                "unexpected error: {message}"
+            );
+        }
     }
 
     #[tokio::test]

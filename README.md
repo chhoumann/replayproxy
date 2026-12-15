@@ -140,6 +140,8 @@ oversize_behavior = "skip"
 With `oversize_behavior = "skip"`, oversized bypassed traffic skips `on_request`/`on_response`
 hooks and is streamed upstream/downstream without recording.
 
+Without the `grpc` feature, replayproxy checks that configured proto files exist and are nonempty. It skips source compilation and syntax validation and matches opaque request bodies.
+
 Proto-aware gRPC matching via `[routes.grpc]` requires the `grpc` feature:
 
 ```bash

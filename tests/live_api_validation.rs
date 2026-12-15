@@ -5,8 +5,8 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use bytes::Bytes;
 use http_body_util::{BodyExt as _, Full};
+use hyper::body::Bytes;
 use hyper::{Method, Request, StatusCode, Uri, body::Incoming};
 use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
@@ -424,7 +424,7 @@ async fn send_forward_post(
         let proxy = reqwest::Proxy::all(format!("http://{proxy_addr}")).unwrap();
         let client = reqwest::blocking::Client::builder()
             .proxy(proxy)
-            .add_root_certificate(cert)
+            .tls_certs_only([cert])
             .timeout(std::time::Duration::from_secs(30))
             .build()
             .unwrap();

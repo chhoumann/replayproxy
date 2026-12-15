@@ -7,9 +7,9 @@ use std::{
 };
 
 use anyhow::bail;
-use bytes::Bytes;
 use clap::{Parser, Subcommand};
 use http_body_util::{BodyExt, Full};
+use hyper::body::Bytes;
 use hyper::{Method, Request, Uri};
 use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
@@ -1777,7 +1777,7 @@ active_session = "{active_session}"
             SessionExportFormat::Json => {
                 serde_json::to_vec_pretty(value).expect("json fixture should serialize")
             }
-            SessionExportFormat::Yaml => serde_yaml::to_string(value)
+            SessionExportFormat::Yaml => serde_saphyr::to_string(value)
                 .expect("yaml fixture should serialize")
                 .into_bytes(),
         }
@@ -1884,7 +1884,7 @@ active_session = "{active_session}"
             match format {
                 SessionExportFormat::Json => serde_json::from_slice(&manifest_bytes)
                     .expect("json manifest should deserialize"),
-                SessionExportFormat::Yaml => serde_yaml::from_slice(&manifest_bytes)
+                SessionExportFormat::Yaml => serde_saphyr::from_slice(&manifest_bytes)
                     .expect("yaml manifest should deserialize"),
             };
         assert_eq!(

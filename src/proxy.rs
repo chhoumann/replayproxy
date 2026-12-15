@@ -19,9 +19,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use bytes::Bytes;
 use futures_util::{SinkExt as _, StreamExt as _};
 use http_body_util::{BodyExt as _, Full, combinators::BoxBody};
+use hyper::body::Bytes;
 use hyper::{
     Method, Request, Response, StatusCode, Uri,
     body::{Frame, Incoming},
@@ -142,7 +142,6 @@ impl ProxyHandle {
 }
 
 pub async fn serve(config: &Config) -> anyhow::Result<ProxyHandle> {
-    ensure_rustls_crypto_provider()?;
     validate_tls_ca_material(config)?;
 
     let listener = TcpListener::bind(config.proxy.listen)
@@ -435,24 +434,9 @@ async fn run_retention_prune_tick(session_manager: &SessionManager, status: &Arc
     }
 }
 
-fn ensure_rustls_crypto_provider() -> anyhow::Result<()> {
-    if rustls::crypto::CryptoProvider::get_default().is_some() {
-        return Ok(());
-    }
-
-    if rustls::crypto::ring::default_provider()
-        .install_default()
-        .is_err()
-        && rustls::crypto::CryptoProvider::get_default().is_none()
-    {
-        return Err(anyhow::anyhow!("install rustls ring crypto provider"));
-    }
-    Ok(())
-}
-
 fn build_proxy_https_connector() -> anyhow::Result<ProxyHttpsConnector> {
     let connector = HttpsConnectorBuilder::new()
-        .with_native_roots()
+        .with_provider_and_native_roots(rustls::crypto::aws_lc_rs::default_provider())
         .map_err(|err| anyhow::anyhow!("load native TLS root certificates: {err}"))?
         .https_or_http()
         .enable_http1()
@@ -647,8 +631,26 @@ struct RouteGrpcDescriptors {
     match_json_paths: Vec<String>,
     proto_files: Vec<LoadedGrpcProtoFile>,
     #[cfg(feature = "grpc")]
-    descriptor_sets: Vec<Arc<[u8]>>,
+    descriptor_sets: Vec<GrpcDescriptorSet>,
 }
+
+#[cfg(feature = "grpc")]
+#[derive(Debug, Clone)]
+struct GrpcDescriptorSet {
+    bytes: Arc<[u8]>,
+    pool: DescriptorPool,
+}
+
+#[cfg(feature = "grpc")]
+impl PartialEq for GrpcDescriptorSet {
+    fn eq(&self, other: &Self) -> bool {
+        // DescriptorPool equality uses allocation identity, which changes on reload.
+        self.bytes == other.bytes
+    }
+}
+
+#[cfg(feature = "grpc")]
+impl Eq for GrpcDescriptorSet {}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LoadedGrpcProtoFile {
@@ -973,7 +975,6 @@ fn load_route_grpc_descriptors(
     };
 
     let mut proto_files = Vec::with_capacity(grpc.proto_files.len());
-    let mut proto_source_paths = Vec::new();
     for proto_file in &grpc.proto_files {
         if proto_file.as_os_str().is_empty() {
             anyhow::bail!("{route_ref}: `routes.grpc.proto_files` entries must not be empty");
@@ -993,18 +994,12 @@ fn load_route_grpc_descriptors(
             );
         }
 
-        let is_proto_source = proto_file_extension_is_proto(resolved_path.as_path());
         proto_files.push(LoadedGrpcProtoFile {
-            path: resolved_path.clone(),
+            path: resolved_path,
             descriptor_bytes: Arc::from(descriptor_bytes),
         });
-
-        if is_proto_source {
-            proto_source_paths.push(resolved_path);
-        }
     }
 
-    validate_grpc_proto_sources(route_ref, &proto_source_paths, config_source_path)?;
     let match_json_paths = grpc
         .match_fields
         .iter()
@@ -1012,12 +1007,7 @@ fn load_route_grpc_descriptors(
         .collect();
 
     #[cfg(feature = "grpc")]
-    let descriptor_sets = load_grpc_descriptor_sets(
-        route_ref,
-        &proto_files,
-        &proto_source_paths,
-        config_source_path,
-    )?;
+    let descriptor_sets = load_grpc_descriptor_sets(route_ref, &proto_files, config_source_path)?;
 
     #[cfg(not(feature = "grpc"))]
     if !grpc.match_fields.is_empty() {
@@ -1036,48 +1026,33 @@ fn load_route_grpc_descriptors(
     }))
 }
 
-fn validate_grpc_proto_sources(
-    route_ref: &str,
-    proto_source_paths: &[PathBuf],
-    config_source_path: Option<&Path>,
-) -> anyhow::Result<()> {
-    if proto_source_paths.is_empty() {
-        return Ok(());
-    }
-
-    let include_paths = grpc_proto_include_paths(proto_source_paths, config_source_path);
-    protox::compile(
-        proto_source_paths.iter().map(PathBuf::as_path),
-        include_paths.iter().map(PathBuf::as_path),
-    )
-    .map_err(|err| {
-        anyhow::anyhow!("{route_ref}: compile `routes.grpc.proto_files` .proto descriptors: {err}")
-    })?;
-
-    Ok(())
-}
-
 #[cfg(feature = "grpc")]
 fn load_grpc_descriptor_sets(
     route_ref: &str,
     proto_files: &[LoadedGrpcProtoFile],
-    proto_source_paths: &[PathBuf],
     config_source_path: Option<&Path>,
-) -> anyhow::Result<Vec<Arc<[u8]>>> {
+) -> anyhow::Result<Vec<GrpcDescriptorSet>> {
     let mut descriptor_sets = Vec::new();
+    let proto_source_paths: Vec<_> = proto_files
+        .iter()
+        .filter(|file| proto_file_extension_is_proto(&file.path))
+        .map(|file| file.path.as_path())
+        .collect();
 
     if !proto_source_paths.is_empty() {
-        let include_paths = grpc_proto_include_paths(proto_source_paths, config_source_path);
+        let include_paths = grpc_proto_include_paths(&proto_source_paths, config_source_path);
         let compiled_descriptor_set = protox::compile(
-            proto_source_paths.iter().map(PathBuf::as_path),
+            proto_source_paths,
             include_paths.iter().map(PathBuf::as_path),
         )
         .map_err(|err| {
             anyhow::anyhow!(
-                "{route_ref}: compile `routes.grpc.proto_files` descriptors for runtime decode: {err}"
+                "{route_ref}: compile `routes.grpc.proto_files` .proto descriptors: {err}"
             )
         })?;
-        descriptor_sets.push(Arc::from(compiled_descriptor_set.encode_to_vec()));
+        let bytes = Arc::from(compiled_descriptor_set.encode_to_vec());
+        let pool = DescriptorPool::from_file_descriptor_set(compiled_descriptor_set)?;
+        descriptor_sets.push(GrpcDescriptorSet { bytes, pool });
     }
 
     for proto_file in proto_files {
@@ -1085,20 +1060,24 @@ fn load_grpc_descriptor_sets(
             continue;
         }
 
-        DescriptorPool::decode(proto_file.descriptor_bytes.as_ref()).map_err(|err| {
+        let pool = DescriptorPool::decode(proto_file.descriptor_bytes.as_ref()).map_err(|err| {
             anyhow::anyhow!(
                 "{route_ref}: decode `routes.grpc.proto_files` descriptor set {}: {err}",
                 proto_file.path.display()
             )
         })?;
-        descriptor_sets.push(Arc::clone(&proto_file.descriptor_bytes));
+        descriptor_sets.push(GrpcDescriptorSet {
+            bytes: Arc::clone(&proto_file.descriptor_bytes),
+            pool,
+        });
     }
 
     Ok(descriptor_sets)
 }
 
+#[cfg(feature = "grpc")]
 fn grpc_proto_include_paths(
-    proto_source_paths: &[PathBuf],
+    proto_source_paths: &[&Path],
     config_source_path: Option<&Path>,
 ) -> Vec<PathBuf> {
     let mut include_paths = Vec::new();
@@ -1120,6 +1099,7 @@ fn grpc_proto_include_paths(
     include_paths
 }
 
+#[cfg(feature = "grpc")]
 fn proto_file_extension_is_proto(path: &Path) -> bool {
     path.extension()
         .and_then(OsStr::to_str)
@@ -2062,10 +2042,9 @@ fn spawn_config_watcher(
         .to_path_buf();
     let watched_source_path = absolute_watch_path(&source_path);
     let (event_tx, mut event_rx) = mpsc::unbounded_channel::<notify::Result<notify::Event>>();
-    let mut watcher = notify::recommended_watcher(move |event| {
-        let _ = event_tx.send(event);
-    })
-    .map_err(|err| anyhow::anyhow!("create config watcher for {}: {err}", source_path.display()))?;
+    let mut watcher = notify::recommended_watcher(event_tx).map_err(|err| {
+        anyhow::anyhow!("create config watcher for {}: {err}", source_path.display())
+    })?;
     watcher
         .watch(&watch_root, RecursiveMode::NonRecursive)
         .map_err(|err| {
@@ -2708,7 +2687,7 @@ fn grpc_decode_request_body_as_json(
 ) -> anyhow::Result<Vec<u8>> {
     let (service_name, method_name) = grpc_path_service_and_method(uri.path())
         .ok_or_else(|| anyhow::anyhow!("parse gRPC method path `{}`", uri.path()))?;
-    let input_message = grpc_find_input_message_descriptor(grpc, service_name, method_name)?
+    let input_message = grpc_find_input_message_descriptor(grpc, service_name, method_name)
         .ok_or_else(|| {
             anyhow::anyhow!(
                 "gRPC method `{service_name}/{method_name}` not found in configured descriptors"
@@ -2752,21 +2731,19 @@ fn grpc_find_input_message_descriptor(
     grpc: &RouteGrpcDescriptors,
     service_name: &str,
     method_name: &str,
-) -> anyhow::Result<Option<MessageDescriptor>> {
+) -> Option<MessageDescriptor> {
     for descriptor_set in &grpc.descriptor_sets {
-        let descriptor_pool = DescriptorPool::decode(descriptor_set.as_ref())
-            .map_err(|err| anyhow::anyhow!("decode gRPC descriptor set: {err}"))?;
-        let Some(service_descriptor) = descriptor_pool.get_service_by_name(service_name) else {
+        let Some(service_descriptor) = descriptor_set.pool.get_service_by_name(service_name) else {
             continue;
         };
         if let Some(method_descriptor) = service_descriptor
             .methods()
             .find(|descriptor| descriptor.name() == method_name)
         {
-            return Ok(Some(method_descriptor.input()));
+            return Some(method_descriptor.input());
         }
     }
-    Ok(None)
+    None
 }
 
 #[cfg(feature = "grpc")]
@@ -5072,10 +5049,13 @@ fn normalize_tunneled_https_request(
 fn build_leaf_tls_acceptor(leaf: &ca::LeafCertMaterial) -> anyhow::Result<TlsAcceptor> {
     let cert_chain = vec![CertificateDer::from(leaf.cert_der.clone())];
     let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf.key_der.clone()));
-    let mut config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(cert_chain, private_key)
-        .map_err(|err| anyhow::anyhow!("build TLS server certificate: {err}"))?;
+    let mut config = rustls::ServerConfig::builder_with_provider(
+        rustls::crypto::aws_lc_rs::default_provider().into(),
+    )
+    .with_safe_default_protocol_versions()?
+    .with_no_client_auth()
+    .with_single_cert(cert_chain, private_key)
+    .map_err(|err| anyhow::anyhow!("build TLS server certificate: {err}"))?;
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Ok(TlsAcceptor::from(Arc::new(config)))
 }
@@ -7727,7 +7707,7 @@ proto_files = ["protos/missing.proto"]
     }
 
     #[test]
-    fn runtime_config_fails_fast_when_grpc_proto_file_is_invalid() {
+    fn runtime_config_validates_grpc_proto_syntax_only_with_grpc() {
         let temp_dir = tempfile::tempdir().expect("tempdir should be created");
         let protos_dir = temp_dir.path().join("protos");
         fs::create_dir_all(&protos_dir).expect("proto dir should be created");
@@ -7761,21 +7741,27 @@ proto_files = ["protos/invalid.proto"]
         .expect("config should be written");
 
         let config = Config::from_path(&config_path).expect("config should parse");
-        let err = super::ProxyRuntimeConfig::from_config(&config)
-            .expect_err("invalid proto file should fail fast");
-        let message = err.to_string();
-        assert!(
-            message.contains("routes[0] (grpc-route)"),
-            "unexpected error: {message}"
-        );
-        assert!(
-            message.contains("routes.grpc.proto_files"),
-            "unexpected error: {message}"
-        );
-        assert!(
-            message.contains("proto descriptors"),
-            "unexpected error: {message}"
-        );
+        let result = super::ProxyRuntimeConfig::from_config(&config);
+        #[cfg(not(feature = "grpc"))]
+        result.expect("opaque matching should not compile .proto sources");
+
+        #[cfg(feature = "grpc")]
+        {
+            let err = result.expect_err("invalid proto file should fail fast");
+            let message = err.to_string();
+            assert!(
+                message.contains("routes[0] (grpc-route)"),
+                "unexpected error: {message}"
+            );
+            assert!(
+                message.contains("routes.grpc.proto_files"),
+                "unexpected error: {message}"
+            );
+            assert!(
+                message.contains("proto descriptors"),
+                "unexpected error: {message}"
+            );
+        }
     }
 
     #[tokio::test]

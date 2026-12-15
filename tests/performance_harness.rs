@@ -10,8 +10,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use bytes::Bytes;
 use http_body_util::{BodyExt as _, Full};
+use hyper::body::Bytes;
 use hyper::{
     Method, Request, Response, StatusCode, Uri,
     body::Incoming,

@@ -419,7 +419,7 @@ fn serialize_export_bytes<T: Serialize>(
         SessionExportFormat::Json => {
             serde_json::to_vec_pretty(value).map_err(|err| err.to_string())
         }
-        SessionExportFormat::Yaml => serde_yaml::to_string(value)
+        SessionExportFormat::Yaml => serde_saphyr::to_string(value)
             .map(|value| value.into_bytes())
             .map_err(|err| err.to_string()),
     }

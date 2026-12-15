@@ -544,7 +544,7 @@ fn deserialize_import_bytes<T: for<'de> Deserialize<'de>>(
         SessionExportFormat::Json => serde_json::from_slice(bytes).map_err(|err| {
             SessionImportError::InvalidRequest(format!("parse {label} `{}`: {err}", path.display()))
         }),
-        SessionExportFormat::Yaml => serde_yaml::from_slice(bytes).map_err(|err| {
+        SessionExportFormat::Yaml => serde_saphyr::from_slice(bytes).map_err(|err| {
             SessionImportError::InvalidRequest(format!("parse {label} `{}`: {err}", path.display()))
         }),
     }

@@ -8,7 +8,7 @@ use hyper::{
     Method, Uri,
     header::{HeaderName, HeaderValue},
 };
-use mlua::{Function, Lua, String as LuaString, Table, Value, VmState};
+use mlua::{Function, Lua, LuaString, Table, Value, VmState};
 
 pub const TRANSFORM_FUNCTION_NAME: &str = "transform";
 const LUA_SCRIPT_TIMEOUT: Duration = Duration::from_millis(50);

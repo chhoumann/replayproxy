@@ -13,9 +13,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use http_body_util::{BodyExt as _, Full};
+use hyper::body::Bytes;
 use hyper::{
     Method, Request, Response, StatusCode, Uri,
     body::{Frame, Incoming},
@@ -2135,6 +2135,7 @@ upstream = "http://{upstream_addr}"
             .arg("--exact")
             .arg("http_client_honors_https_proxy_env_for_forward_proxy_helper")
             .env("REPLAYPROXY_HTTPS_PROXY_TEST_HELPER", "1")
+            .env("REPLAYPROXY_HTTPS_PROXY_TEST_CA", ca_paths.cert_path)
             .env("REPLAYPROXY_HTTPS_PROXY_TEST_URL", &target_url)
             .env("HTTPS_PROXY", &proxy_url)
             .env("https_proxy", &proxy_url)
@@ -2177,8 +2178,10 @@ fn http_client_honors_https_proxy_env_for_forward_proxy_helper() {
     }
 
     let target_url = std::env::var("REPLAYPROXY_HTTPS_PROXY_TEST_URL").unwrap();
+    let ca_pem = fs::read(std::env::var_os("REPLAYPROXY_HTTPS_PROXY_TEST_CA").unwrap()).unwrap();
+    let cert = reqwest::Certificate::from_pem(&ca_pem).unwrap();
     let client = reqwest::blocking::Client::builder()
-        .danger_accept_invalid_certs(true)
+        .tls_certs_only([cert])
         .build()
         .unwrap();
     let response = client
@@ -6456,7 +6459,7 @@ active_session = "{session_name}"
     assert!(manifest_path.as_ref().unwrap().exists());
 
     let manifest_bytes = fs::read(manifest_path.unwrap()).unwrap();
-    let manifest: Value = serde_yaml::from_slice(&manifest_bytes).unwrap();
+    let manifest: Value = serde_saphyr::from_slice(&manifest_bytes).unwrap();
     assert_eq!(manifest["session"].as_str(), Some(session_name));
     assert_eq!(manifest["format"].as_str(), Some("yaml"));
     assert_eq!(manifest["recordings"].as_array().map(Vec::len), Some(1));
@@ -9693,23 +9696,27 @@ async fn read_http_response_head(stream: &mut TcpStream) -> Vec<u8> {
 }
 
 fn tls_client_config_for_ca_cert(ca_cert_path: &Path) -> Arc<ClientConfig> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
     let cert_pem = fs::read(ca_cert_path).unwrap();
     let (_, pem_block) = parse_x509_pem(&cert_pem).unwrap();
     let mut roots = RootCertStore::empty();
     roots.add(CertificateDer::from(pem_block.contents)).unwrap();
-    let mut config = ClientConfig::builder()
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+    let mut config =
+        ClientConfig::builder_with_provider(rustls::crypto::aws_lc_rs::default_provider().into())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Arc::new(config)
 }
 
 fn tls_client_config_without_trust_roots() -> Arc<ClientConfig> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let mut config = ClientConfig::builder()
-        .with_root_certificates(RootCertStore::empty())
-        .with_no_client_auth();
+    let mut config =
+        ClientConfig::builder_with_provider(rustls::crypto::aws_lc_rs::default_provider().into())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(RootCertStore::empty())
+            .with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Arc::new(config)
 }

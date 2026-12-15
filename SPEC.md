@@ -470,17 +470,17 @@ recording_mode = "server-only"       # or "bidirectional"
 |---|---|
 | Language | Rust (latest stable edition) |
 | Async runtime | Tokio |
-| HTTP framework | `hyper` + `tower` (for proxy internals) |
+| HTTP framework | `hyper` + `hyper-util` |
 | TLS | `rustls` + `rcgen` (for cert generation) |
 | SQLite | `rusqlite` with `bundled` feature |
 | JSON | `serde_json` |
 | JSONPath | `serde_json_path` (RFC 9535 compliant) |
 | Lua | `mlua` with Luau or LuaJIT |
-| Protobuf | `prost` + `prost-reflect` for dynamic message decoding |
+| Protobuf | `protox` + `prost-reflect` with the `grpc` feature |
 | Config | `toml` crate |
 | File watching | `notify` crate |
 | Logging | `tracing` + `tracing-subscriber` (JSON formatter) |
-| Metrics | `metrics` + `metrics-exporter-prometheus` |
+| Metrics | Built-in counters and histograms with Prometheus text output |
 | CLI | `clap` (derive API) |
 | WebSocket | `tokio-tungstenite` |
 

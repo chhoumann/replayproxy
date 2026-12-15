@@ -2353,7 +2353,13 @@ recording_mode = "bidirectional"
     let proxy = replayproxy::proxy::serve(&config).await.unwrap();
 
     let ws_url = format!("ws://{}/ws/echo", proxy.listen_addr);
-    let (mut ws_stream, response) = connect_async(ws_url).await.unwrap();
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let mut request = ws_url.into_client_request().unwrap();
+    request.headers_mut().insert(
+        header::SEC_WEBSOCKET_EXTENSIONS,
+        HeaderValue::from_static("permessage-deflate"),
+    );
+    let (mut ws_stream, response) = connect_async(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::SWITCHING_PROTOCOLS);
 
     let Some(Ok(Message::Text(greeting))) = ws_stream.next().await else {
@@ -9542,7 +9548,16 @@ async fn spawn_websocket_upstream() -> (
 
     let join = tokio::spawn(async move {
         let (stream, _peer) = listener.accept().await.unwrap();
-        let mut websocket = accept_async(stream).await.unwrap();
+        let mut websocket =
+            tokio_tungstenite::accept_hdr_async(stream, |req: &Request<()>, response| {
+                assert!(
+                    !req.headers().contains_key(header::SEC_WEBSOCKET_EXTENSIONS),
+                    "relay offered unsupported WebSocket extensions upstream"
+                );
+                Ok(response)
+            })
+            .await
+            .unwrap();
         websocket
             .send(Message::Text("upstream-ready".into()))
             .await

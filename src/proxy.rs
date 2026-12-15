@@ -3125,6 +3125,8 @@ async fn proxy_handler(
         let (mut parts, body) = req.into_parts();
         parts.uri = upstream_uri.clone();
         set_host_header(&mut parts.headers, &upstream_uri);
+        // The relay decodes frames on both legs and does not implement extensions.
+        parts.headers.remove(header::SEC_WEBSOCKET_EXTENSIONS);
         parts.headers.remove("proxy-connection");
         let upstream_req = Request::from_parts(parts, boxed_incoming(body));
 
@@ -4269,6 +4271,9 @@ fn websocket_handshake_response_from_recording(
         };
         response.headers_mut().append(header_name, header_value);
     }
+    response
+        .headers_mut()
+        .remove(header::SEC_WEBSOCKET_EXTENSIONS);
     response.headers_mut().remove("proxy-connection");
     if response.status() == StatusCode::SWITCHING_PROTOCOLS
         && let Some(client_key) = request_headers

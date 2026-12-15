@@ -57,7 +57,7 @@ const BUNDLED_PRESETS: &[BundledPreset] = &[
 ];
 
 #[derive(Debug, Parser)]
-#[command(name = "replayproxy")]
+#[command(name = "replayproxy", version = option_env!("REPLAYPROXY_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")))]
 struct Cli {
     #[command(subcommand)]
     command: Command,

@@ -2424,27 +2424,22 @@ recording_mode = "server-only"
     let captured = upstream_rx.recv().await.unwrap();
     assert_eq!(captured, "hello-proxy");
 
-    ws_stream.close(None).await.unwrap();
     proxy.shutdown().await;
     let _ = upstream_shutdown().await;
 
     let db_path = storage_dir.path().join(session).join("recordings.db");
     let storage = Storage::open(db_path).unwrap();
-    let mut recordings = Vec::new();
-    let mut frames = Vec::new();
-    for _ in 0..40 {
-        recordings = storage.list_recordings(0, 10).await.unwrap();
-        if let Some(recording) = recordings.first() {
-            frames = storage.get_websocket_frames(recording.id).await.unwrap();
-            if frames.len() == 2 {
-                break;
-            }
-        }
-        sleep(Duration::from_millis(25)).await;
-    }
-
+    let recordings = storage.list_recordings(0, 10).await.unwrap();
     assert_eq!(recordings.len(), 1);
-    assert_eq!(frames.len(), 2);
+    let frames = storage
+        .get_websocket_frames(recordings[0].id)
+        .await
+        .unwrap();
+    assert_eq!(
+        frames.len(),
+        2,
+        "shutdown must persist WebSocket frames before returning"
+    );
     assert_eq!(frames[0].frame_index, 0);
     assert_eq!(frames[1].frame_index, 1);
     assert!(frames[0].offset_ms <= frames[1].offset_ms);
@@ -2528,21 +2523,17 @@ recording_mode = "bidirectional"
 
     let db_path = storage_dir.path().join(session).join("recordings.db");
     let storage = Storage::open(db_path).unwrap();
-    let mut recordings = Vec::new();
-    let mut frames = Vec::new();
-    for _ in 0..40 {
-        recordings = storage.list_recordings(0, 10).await.unwrap();
-        if let Some(recording) = recordings.first() {
-            frames = storage.get_websocket_frames(recording.id).await.unwrap();
-            if frames.len() == 6 {
-                break;
-            }
-        }
-        sleep(Duration::from_millis(25)).await;
-    }
-
+    let recordings = storage.list_recordings(0, 10).await.unwrap();
     assert_eq!(recordings.len(), 1);
-    assert_eq!(frames.len(), 6);
+    let frames = storage
+        .get_websocket_frames(recordings[0].id)
+        .await
+        .unwrap();
+    assert_eq!(
+        frames.len(),
+        6,
+        "shutdown must persist WebSocket frames before returning"
+    );
     assert_eq!(
         frames
             .iter()
@@ -5300,6 +5291,43 @@ upstream = "http://{upstream_addr}"
 }
 
 #[tokio::test]
+async fn admin_config_reload_reports_websocket_recording_mode_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("replayproxy.toml");
+    let source = r#"
+[proxy]
+listen = "127.0.0.1:0"
+admin_port = 0
+
+[[routes]]
+path_prefix = "/ws"
+upstream = "http://127.0.0.1:9"
+
+[routes.websocket]
+recording_mode = "server-only"
+"#;
+    fs::write(&path, source).unwrap();
+    let config = replayproxy::config::Config::from_path(&path).unwrap();
+    let proxy = replayproxy::proxy::serve(&config).await.unwrap();
+    let admin = proxy.admin_listen_addr.unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+
+    fs::write(&path, source.replace("server-only", "bidirectional")).unwrap();
+    let request = Request::post(format!("http://{admin}/_admin/config/reload"))
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let response = client.request(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let report = response_json(response).await;
+    assert_eq!(
+        report["routes_changed"], 1,
+        "WebSocket mode change missing from reload report"
+    );
+    assert_eq!(report["changed"], true);
+    proxy.shutdown().await;
+}
+
+#[tokio::test]
 async fn admin_config_reload_endpoint_reports_route_diff_without_key_setting_changes() {
     let (upstream_addr, mut upstream_rx, upstream_shutdown) = spawn_upstream().await;
     let config_dir = tempfile::tempdir().unwrap();
@@ -5597,6 +5625,7 @@ listen = "127.0.0.1:0"
     let _ = upstream_shutdown().await;
 }
 
+#[cfg(feature = "watch")]
 #[tokio::test]
 async fn config_watcher_applies_config_updates_from_active_source_path() {
     let (upstream_addr, mut upstream_rx, upstream_shutdown) = spawn_upstream().await;
@@ -5671,6 +5700,7 @@ upstream = "http://{upstream_addr}"
     let _ = upstream_shutdown().await;
 }
 
+#[cfg(feature = "watch")]
 #[tokio::test]
 async fn config_watcher_debounces_rapid_file_changes() {
     let (upstream_addr, mut upstream_rx, upstream_shutdown) = spawn_upstream().await;
@@ -9528,6 +9558,8 @@ async fn spawn_websocket_upstream() -> (
             .send(Message::Text(format!("ack:{text}").into()))
             .await
             .unwrap();
+        // Keep the upstream open until the client closes or the proxy shuts down.
+        let _ = websocket.next().await;
     });
 
     (addr, rx, move || join)
@@ -10284,6 +10316,7 @@ async fn response_json(response: Response<Incoming>) -> Value {
     serde_json::from_slice(&body_bytes).unwrap()
 }
 
+#[cfg(feature = "watch")]
 async fn wait_for_proxy_status(
     client: &Client<HttpConnector, Full<Bytes>>,
     uri: Uri,

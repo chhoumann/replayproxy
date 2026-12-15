@@ -48,7 +48,7 @@ use serde_json_path::JsonPath;
 use tokio::sync::mpsc;
 use tokio::{
     net::{TcpListener, TcpStream},
-    sync::{Mutex as AsyncMutex, oneshot},
+    sync::{Mutex as AsyncMutex, oneshot, watch},
     time::{Instant as TokioInstant, MissedTickBehavior, Sleep},
 };
 use tokio_rustls::TlsAcceptor;
@@ -63,7 +63,7 @@ use crate::{
     config::{
         BodyOversizePolicy, CacheMissPolicy, Config, GrpcConfig, QueryMatchMode, RateLimitConfig,
         RedactConfig, RequestUrlLogMode, RouteMatchConfig, RouteMode, StreamingConfig,
-        TransformConfig, TransformOversizeBehavior, WebSocketConfig, WebSocketRecordingMode,
+        TransformConfig, TransformOversizeBehavior, WebSocketRecordingMode,
         grpc_match_field_to_json_path,
     },
     matching,
@@ -84,6 +84,7 @@ const REDACTION_PLACEHOLDER: &str = "[REDACTED]";
 const SUBSET_QUERY_CANDIDATE_LIMIT: usize = 4096;
 const ADMIN_RECORDINGS_DEFAULT_LIMIT: usize = 100;
 const ADMIN_API_TOKEN_HEADER: &str = "x-replayproxy-admin-token";
+#[cfg(feature = "watch")]
 const CONFIG_WATCH_DEBOUNCE_WINDOW: Duration = Duration::from_millis(250);
 const DURATION_HISTOGRAM_BUCKETS: [(&str, u64); 12] = [
     ("0.001", 1_000),
@@ -275,6 +276,9 @@ pub async fn serve(config: &Config) -> anyhow::Result<ProxyHandle> {
                 }
             }
         }
+        // A relay holds its receiver through the final SQLite write, even on peer close.
+        state.websocket_shutdown.send_replace(true);
+        state.websocket_shutdown.closed().await;
     });
 
     let (admin_shutdown_tx, admin_join) = if let Some(admin_listener) = admin_listener {
@@ -594,7 +598,7 @@ struct ProxyRoute {
     body_oversize: BodyOversizePolicy,
     match_config: Option<RouteMatchConfig>,
     streaming: Option<StreamingConfig>,
-    websocket: Option<WebSocketConfig>,
+    websocket_mode: Option<WebSocketRecordingMode>,
     grpc: Option<RouteGrpcDescriptors>,
     rate_limit: Option<RouteRateLimit>,
     // Consumed by upcoming redaction storage steps.
@@ -894,7 +898,10 @@ impl ProxyRuntimeConfig {
                 body_oversize: route.body_oversize.unwrap_or(BodyOversizePolicy::Error),
                 match_config: route.match_.clone(),
                 streaming: route.streaming.clone(),
-                websocket: route.websocket.clone(),
+                websocket_mode: route.websocket.as_ref().map(|ws| {
+                    ws.recording_mode
+                        .unwrap_or(WebSocketRecordingMode::Bidirectional)
+                }),
                 grpc: load_route_grpc_descriptors(
                     &route_ref,
                     route.grpc.as_ref(),
@@ -1709,11 +1716,11 @@ impl RuntimeStatus {
     }
 
     fn decrement_active_connections(&self) {
-        let _ =
-            self.active_connections
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
-                    value.checked_sub(1)
-                });
+        let _ = self
+            .active_connections
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                value.checked_sub(1)
+            });
     }
 
     fn set_active_session_recordings_total(&self, total: u64) {
@@ -1733,7 +1740,7 @@ impl RuntimeStatus {
     }
 
     fn decrement_active_session_recordings_total(&self) {
-        let _ = self.active_session_recordings_total.fetch_update(
+        let _ = self.active_session_recordings_total.try_update(
             Ordering::Relaxed,
             Ordering::Relaxed,
             |value| value.checked_sub(1),
@@ -1885,6 +1892,7 @@ fn proxy_route_configs_equal(current: &ProxyRoute, next: &ProxyRoute) -> bool {
         && current.body_oversize == next.body_oversize
         && route_match_configs_equal(current.match_config.as_ref(), next.match_config.as_ref())
         && streaming_configs_equal(current.streaming.as_ref(), next.streaming.as_ref())
+        && current.websocket_mode == next.websocket_mode
         && current.grpc == next.grpc
         && rate_limit_configs_equal(current.rate_limit.as_ref(), next.rate_limit.as_ref())
         && redact_configs_equal(current.redact.as_ref(), next.redact.as_ref())
@@ -2209,6 +2217,7 @@ fn absolute_watch_path(path: &std::path::Path) -> PathBuf {
 
 #[derive(Debug)]
 struct ProxyState {
+    websocket_shutdown: watch::Sender<bool>,
     runtime_config: Arc<RwLock<ProxyRuntimeConfig>>,
     client: HttpClient,
     h2_upstream_client: HttpClient,
@@ -2239,6 +2248,7 @@ impl ProxyState {
         record_rate_limiters: Arc<RecordRateLimiterRegistry>,
     ) -> Self {
         Self {
+            websocket_shutdown: watch::Sender::new(false),
             runtime_config,
             client,
             h2_upstream_client,
@@ -2318,7 +2328,7 @@ fn unmatched_fallback_route(mode: RouteMode) -> ProxyRoute {
         body_oversize: BodyOversizePolicy::Error,
         match_config: None,
         streaming: None,
-        websocket: None,
+        websocket_mode: None,
         grpc: None,
         rate_limit: None,
         redact: None,
@@ -2927,12 +2937,9 @@ async fn proxy_handler(
         }
     }
 
-    if route.websocket.is_some() && is_websocket_upgrade_request(&req) {
-        let websocket_recording_mode = route
-            .websocket
-            .as_ref()
-            .and_then(|websocket| websocket.recording_mode)
-            .unwrap_or(WebSocketRecordingMode::Bidirectional);
+    if let Some(websocket_recording_mode) = route.websocket_mode
+        && is_websocket_upgrade_request(&req)
+    {
         let preserve_websocket_timing = route
             .streaming
             .as_ref()
@@ -3235,12 +3242,14 @@ async fn proxy_handler(
                 };
 
             let upstream_on_upgrade = hyper::upgrade::on(&mut upstream_res);
+            let shutdown = state.websocket_shutdown.subscribe();
             let websocket_route_ref = route.route_ref.clone();
             tokio::spawn(async move {
                 if let Err(err) = tunnel_websocket_upgraded_connections(
                     client_on_upgrade,
                     upstream_on_upgrade,
                     websocket_recording_target,
+                    shutdown,
                 )
                 .await
                 {
@@ -4561,6 +4570,37 @@ async fn tunnel_websocket_upgraded_connections(
     client_on_upgrade: hyper::upgrade::OnUpgrade,
     upstream_on_upgrade: hyper::upgrade::OnUpgrade,
     websocket_recording: Option<WebSocketRecordingTarget>,
+    mut shutdown: watch::Receiver<bool>,
+) -> anyhow::Result<()> {
+    let recording_mode = websocket_recording
+        .as_ref()
+        .map(|recording| recording.recording_mode);
+    let mut recorded_frames = Vec::new();
+    let result = tokio::select! {
+        _ = shutdown.wait_for(|stopping| *stopping) => Ok(()),
+        result = relay_websocket_frames(client_on_upgrade, upstream_on_upgrade, recording_mode, &mut recorded_frames) => result,
+    };
+
+    if let Some(websocket_recording) = websocket_recording
+        && let Err(err) = websocket_recording
+            .storage
+            .insert_websocket_frames(websocket_recording.recording_id, recorded_frames)
+            .await
+    {
+        tracing::debug!(
+            recording_id = websocket_recording.recording_id,
+            "failed to persist websocket frames: {err}",
+        );
+    }
+
+    result
+}
+
+async fn relay_websocket_frames(
+    client_on_upgrade: hyper::upgrade::OnUpgrade,
+    upstream_on_upgrade: hyper::upgrade::OnUpgrade,
+    recording_mode: Option<WebSocketRecordingMode>,
+    recorded_frames: &mut Vec<WebSocketFrame>,
 ) -> anyhow::Result<()> {
     let client_upgraded = client_on_upgrade
         .await
@@ -4581,10 +4621,6 @@ async fn tunnel_websocket_upgraded_connections(
     )
     .await;
 
-    let recording_mode = websocket_recording
-        .as_ref()
-        .map(|recording| recording.recording_mode);
-    let mut recorded_frames = Vec::new();
     let mut next_frame_index: u32 = 0;
     let websocket_started_at = Instant::now();
     let mut relay_error: Option<anyhow::Error> = None;
@@ -4604,7 +4640,7 @@ async fn tunnel_websocket_upgraded_connections(
                     }
                 };
                 maybe_record_websocket_message(
-                    &mut recorded_frames,
+                    recorded_frames,
                     &mut next_frame_index,
                     recording_mode,
                     WebSocketFrameDirection::ClientToServer,
@@ -4636,7 +4672,7 @@ async fn tunnel_websocket_upgraded_connections(
                     }
                 };
                 maybe_record_websocket_message(
-                    &mut recorded_frames,
+                    recorded_frames,
                     &mut next_frame_index,
                     recording_mode,
                     WebSocketFrameDirection::ServerToClient,
@@ -4656,18 +4692,6 @@ async fn tunnel_websocket_upgraded_connections(
                 }
             }
         }
-    }
-
-    if let Some(websocket_recording) = websocket_recording
-        && let Err(err) = websocket_recording
-            .storage
-            .insert_websocket_frames(websocket_recording.recording_id, recorded_frames)
-            .await
-    {
-        tracing::debug!(
-            recording_id = websocket_recording.recording_id,
-            "failed to persist websocket frames: {err}",
-        );
     }
 
     if let Some(relay_error) = relay_error {
@@ -7028,7 +7052,7 @@ mod tests {
             body_oversize: BodyOversizePolicy::Error,
             match_config: None,
             streaming: None,
-            websocket: None,
+            websocket_mode: None,
             grpc: None,
             rate_limit: None,
             redact: None,

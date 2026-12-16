@@ -193,7 +193,7 @@ upstream = "http://{upstream_addr}"
 
 #[tokio::test]
 async fn reverse_proxy_forwards_direct_http2_to_h2c_upstream() {
-    let (upstream_addr, mut upstream_rx, upstream_shutdown) = spawn_grpc_upstream().await;
+    let (upstream_addr, mut upstream_rx, upstream_shutdown) = spawn_grpc_upstream("0").await;
 
     let config_toml = format!(
         r#"
@@ -229,18 +229,7 @@ upstream = "http://{upstream_addr}"
         .body(Full::new(grpc_payload.clone()))
         .unwrap();
     let res = sender.send_request(req).await.unwrap();
-    assert_eq!(res.version(), hyper::Version::HTTP_2);
-    assert_eq!(res.status(), StatusCode::OK);
-    assert_eq!(
-        res.headers().get(header::CONTENT_TYPE).unwrap(),
-        &HeaderValue::from_static("application/grpc")
-    );
-    assert_eq!(
-        res.headers().get("grpc-status").unwrap(),
-        &HeaderValue::from_static("0")
-    );
-    let body_bytes = res.into_body().collect().await.unwrap().to_bytes();
-    assert_eq!(&body_bytes[..], b"\x00\x00\x00\x00\x00");
+    assert_grpc_response(res, "0").await;
 
     let captured = upstream_rx.recv().await.unwrap();
     assert_eq!(captured.version, hyper::Version::HTTP_2);
@@ -266,7 +255,7 @@ upstream = "http://{upstream_addr}"
 #[tokio::test]
 async fn direct_http2_route_recovers_after_repeated_upstream_connect_failures() {
     let (healthy_upstream_addr, mut healthy_upstream_rx, healthy_upstream_shutdown) =
-        spawn_grpc_upstream().await;
+        spawn_grpc_upstream("0").await;
 
     let config_toml = format!(
         r#"
@@ -341,18 +330,7 @@ mode = "record"
         .body(Full::new(grpc_payload.clone()))
         .unwrap();
     let healthy_res = sender.send_request(healthy_req).await.unwrap();
-    assert_eq!(healthy_res.version(), hyper::Version::HTTP_2);
-    assert_eq!(healthy_res.status(), StatusCode::OK);
-    assert_eq!(
-        healthy_res.headers().get(header::CONTENT_TYPE).unwrap(),
-        &HeaderValue::from_static("application/grpc")
-    );
-    assert_eq!(
-        healthy_res.headers().get("grpc-status").unwrap(),
-        &HeaderValue::from_static("0")
-    );
-    let healthy_body = healthy_res.into_body().collect().await.unwrap().to_bytes();
-    assert_eq!(&healthy_body[..], b"\x00\x00\x00\x00\x00");
+    assert_grpc_response(healthy_res, "0").await;
 
     let captured = healthy_upstream_rx.recv().await.unwrap();
     assert_eq!(captured.version, hyper::Version::HTTP_2);
@@ -375,7 +353,7 @@ mode = "record"
 #[tokio::test]
 async fn direct_http2_route_dns_resolution_failures_recover_without_connection_leak() {
     let (healthy_upstream_addr, mut healthy_upstream_rx, healthy_upstream_shutdown) =
-        spawn_grpc_upstream().await;
+        spawn_grpc_upstream("0").await;
 
     let config_toml = format!(
         r#"
@@ -450,18 +428,7 @@ mode = "record"
         .body(Full::new(grpc_payload.clone()))
         .unwrap();
     let healthy_res = sender.send_request(healthy_req).await.unwrap();
-    assert_eq!(healthy_res.version(), hyper::Version::HTTP_2);
-    assert_eq!(healthy_res.status(), StatusCode::OK);
-    assert_eq!(
-        healthy_res.headers().get(header::CONTENT_TYPE).unwrap(),
-        &HeaderValue::from_static("application/grpc")
-    );
-    assert_eq!(
-        healthy_res.headers().get("grpc-status").unwrap(),
-        &HeaderValue::from_static("0")
-    );
-    let healthy_body = healthy_res.into_body().collect().await.unwrap().to_bytes();
-    assert_eq!(&healthy_body[..], b"\x00\x00\x00\x00\x00");
+    assert_grpc_response(healthy_res, "0").await;
 
     let captured = healthy_upstream_rx.recv().await.unwrap();
     assert_eq!(captured.version, hyper::Version::HTTP_2);
@@ -602,7 +569,7 @@ mode = "record"
 
 #[tokio::test]
 async fn forward_proxy_connect_tunnels_grpc_over_http2_passthrough() {
-    let (upstream_addr, mut upstream_rx, upstream_shutdown) = spawn_grpc_upstream().await;
+    let (upstream_addr, mut upstream_rx, upstream_shutdown) = spawn_grpc_upstream("0").await;
 
     let config = replayproxy::config::Config::from_toml_str(
         r#"
@@ -647,18 +614,7 @@ path_prefix = "/"
         .body(Full::new(grpc_payload.clone()))
         .unwrap();
     let res = sender.send_request(req).await.unwrap();
-    assert_eq!(res.version(), hyper::Version::HTTP_2);
-    assert_eq!(res.status(), StatusCode::OK);
-    assert_eq!(
-        res.headers().get(header::CONTENT_TYPE).unwrap(),
-        &HeaderValue::from_static("application/grpc")
-    );
-    assert_eq!(
-        res.headers().get("grpc-status").unwrap(),
-        &HeaderValue::from_static("0")
-    );
-    let body_bytes = res.into_body().collect().await.unwrap().to_bytes();
-    assert_eq!(&body_bytes[..], b"\x00\x00\x00\x00\x00");
+    assert_grpc_response(res, "0").await;
 
     let captured = upstream_rx.recv().await.unwrap();
     assert_eq!(captured.version, hyper::Version::HTTP_2);
@@ -681,7 +637,16 @@ path_prefix = "/"
 
 #[tokio::test]
 async fn grpc_opaque_record_then_replay_matches_on_raw_request_bytes() {
-    let (upstream_addr, mut upstream_rx, upstream_shutdown) = spawn_grpc_upstream().await;
+    assert_grpc_record_then_replay("0").await;
+}
+
+#[tokio::test]
+async fn grpc_record_then_replay_preserves_invalid_argument_trailers_without_data() {
+    assert_grpc_record_then_replay("3").await;
+}
+
+async fn assert_grpc_record_then_replay(status: &'static str) {
+    let (upstream_addr, mut upstream_rx, upstream_shutdown) = spawn_grpc_upstream(status).await;
 
     let storage_dir = tempfile::tempdir().unwrap();
     let session = "default";
@@ -725,22 +690,7 @@ mode = "record"
         .body(Full::new(recorded_payload.clone()))
         .unwrap();
     let record_response = sender.send_request(record_request).await.unwrap();
-    assert_eq!(record_response.status(), StatusCode::OK);
-    assert_eq!(
-        record_response.headers().get(header::CONTENT_TYPE).unwrap(),
-        &HeaderValue::from_static("application/grpc")
-    );
-    assert_eq!(
-        record_response.headers().get("grpc-status").unwrap(),
-        &HeaderValue::from_static("0")
-    );
-    let record_body = record_response
-        .into_body()
-        .collect()
-        .await
-        .unwrap()
-        .to_bytes();
-    assert_eq!(&record_body[..], b"\x00\x00\x00\x00\x00");
+    assert_grpc_response(record_response, status).await;
 
     let captured = upstream_rx.recv().await.unwrap();
     assert_eq!(captured.version, hyper::Version::HTTP_2);
@@ -792,25 +742,7 @@ cache_miss = "error"
         .body(Full::new(recorded_payload.clone()))
         .unwrap();
     let replay_hit_response = sender.send_request(replay_hit_request).await.unwrap();
-    assert_eq!(replay_hit_response.status(), StatusCode::OK);
-    assert_eq!(
-        replay_hit_response
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .unwrap(),
-        &HeaderValue::from_static("application/grpc")
-    );
-    assert_eq!(
-        replay_hit_response.headers().get("grpc-status").unwrap(),
-        &HeaderValue::from_static("0")
-    );
-    let replay_hit_body = replay_hit_response
-        .into_body()
-        .collect()
-        .await
-        .unwrap()
-        .to_bytes();
-    assert_eq!(&replay_hit_body[..], b"\x00\x00\x00\x00\x00");
+    assert_grpc_response(replay_hit_response, status).await;
 
     let replay_miss_payload = Bytes::from_static(b"\x00\x00\x00\x00\x05jello");
     let replay_miss_request = Request::builder()
@@ -849,7 +781,7 @@ cache_miss = "error"
 
 #[tokio::test]
 async fn grpc_export_import_round_trip_replays_from_imported_session() {
-    let (upstream_addr, mut upstream_rx, upstream_shutdown) = spawn_grpc_upstream().await;
+    let (upstream_addr, mut upstream_rx, upstream_shutdown) = spawn_grpc_upstream("0").await;
 
     let storage_dir = tempfile::tempdir().unwrap();
     let source_session = "source";
@@ -894,22 +826,7 @@ mode = "record"
         .body(Full::new(recorded_payload.clone()))
         .unwrap();
     let record_response = sender.send_request(record_request).await.unwrap();
-    assert_eq!(record_response.status(), StatusCode::OK);
-    assert_eq!(
-        record_response.headers().get(header::CONTENT_TYPE).unwrap(),
-        &HeaderValue::from_static("application/grpc")
-    );
-    assert_eq!(
-        record_response.headers().get("grpc-status").unwrap(),
-        &HeaderValue::from_static("0")
-    );
-    let record_body = record_response
-        .into_body()
-        .collect()
-        .await
-        .unwrap()
-        .to_bytes();
-    assert_eq!(&record_body[..], b"\x00\x00\x00\x00\x00");
+    assert_grpc_response(record_response, "0").await;
 
     let captured = upstream_rx.recv().await.unwrap();
     assert_eq!(captured.version, hyper::Version::HTTP_2);
@@ -986,6 +903,9 @@ path_prefix = "/"
 upstream = "http://127.0.0.1:9"
 mode = "replay"
 cache_miss = "error"
+
+[routes.streaming]
+preserve_timing = true
 "#,
         storage_dir.path().display()
     );
@@ -1012,25 +932,7 @@ cache_miss = "error"
         .body(Full::new(recorded_payload.clone()))
         .unwrap();
     let replay_hit_response = sender.send_request(replay_hit_request).await.unwrap();
-    assert_eq!(replay_hit_response.status(), StatusCode::OK);
-    assert_eq!(
-        replay_hit_response
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .unwrap(),
-        &HeaderValue::from_static("application/grpc")
-    );
-    assert_eq!(
-        replay_hit_response.headers().get("grpc-status").unwrap(),
-        &HeaderValue::from_static("0")
-    );
-    let replay_hit_body = replay_hit_response
-        .into_body()
-        .collect()
-        .await
-        .unwrap()
-        .to_bytes();
-    assert_eq!(&replay_hit_body[..], b"\x00\x00\x00\x00\x00");
+    assert_grpc_response(replay_hit_response, "0").await;
 
     let replay_miss_request = Request::builder()
         .method(Method::POST)
@@ -1057,7 +959,7 @@ cache_miss = "error"
 #[tokio::test]
 #[cfg(feature = "grpc")]
 async fn grpc_proto_aware_record_then_replay_matches_selected_fields() {
-    let (upstream_addr, mut upstream_rx, upstream_shutdown) = spawn_grpc_upstream().await;
+    let (upstream_addr, mut upstream_rx, upstream_shutdown) = spawn_grpc_upstream("0").await;
 
     let temp_dir = tempfile::tempdir().unwrap();
     let storage_dir = temp_dir.path().join("storage");
@@ -1133,14 +1035,7 @@ match_fields = ["model_name", "input_text"]
         .body(Full::new(recorded_payload.clone()))
         .unwrap();
     let record_response = sender.send_request(record_request).await.unwrap();
-    assert_eq!(record_response.status(), StatusCode::OK);
-    let record_body = record_response
-        .into_body()
-        .collect()
-        .await
-        .unwrap()
-        .to_bytes();
-    assert_eq!(&record_body[..], b"\x00\x00\x00\x00\x00");
+    assert_grpc_response(record_response, "0").await;
 
     let captured = upstream_rx.recv().await.unwrap();
     assert_eq!(captured.uri.path(), "/inference.InferenceService/Predict");
@@ -1198,14 +1093,7 @@ match_fields = ["model_name", "input_text"]
         .body(Full::new(replay_hit_payload))
         .unwrap();
     let replay_hit_response = sender.send_request(replay_hit_request).await.unwrap();
-    assert_eq!(replay_hit_response.status(), StatusCode::OK);
-    let replay_hit_body = replay_hit_response
-        .into_body()
-        .collect()
-        .await
-        .unwrap()
-        .to_bytes();
-    assert_eq!(&replay_hit_body[..], b"\x00\x00\x00\x00\x00");
+    assert_grpc_response(replay_hit_response, "0").await;
 
     let replay_miss_payload = grpc_unary_frame(&encode_predict_request(
         "model-a",
@@ -5915,6 +5803,7 @@ async fn metrics_endpoint_reuses_cached_recording_totals_between_scrapes() {
             request_body: Vec::new(),
             response_status: 200,
             response_headers: Vec::new(),
+            response_trailers: Vec::new(),
             response_body: b"default".to_vec(),
             created_at_unix_ms: 1,
         })
@@ -5934,6 +5823,7 @@ async fn metrics_endpoint_reuses_cached_recording_totals_between_scrapes() {
             request_body: Vec::new(),
             response_status: 200,
             response_headers: Vec::new(),
+            response_trailers: Vec::new(),
             response_body: b"secondary".to_vec(),
             created_at_unix_ms: 2,
         })
@@ -6015,6 +5905,7 @@ async fn metrics_endpoint_refreshes_multi_session_totals_after_recording_delete(
             request_body: Vec::new(),
             response_status: 200,
             response_headers: Vec::new(),
+            response_trailers: Vec::new(),
             response_body: b"default".to_vec(),
             created_at_unix_ms: 3,
         })
@@ -6034,6 +5925,7 @@ async fn metrics_endpoint_refreshes_multi_session_totals_after_recording_delete(
             request_body: Vec::new(),
             response_status: 200,
             response_headers: Vec::new(),
+            response_trailers: Vec::new(),
             response_body: b"secondary".to_vec(),
             created_at_unix_ms: 4,
         })
@@ -6407,6 +6299,7 @@ async fn admin_session_export_endpoint_honors_yaml_format_and_returns_json_resul
             request_body: br#"{"prompt":"hello"}"#.to_vec(),
             response_status: 200,
             response_headers: vec![("content-type".to_owned(), b"application/json".to_vec())],
+            response_trailers: Vec::new(),
             response_body: br#"{"ok":true}"#.to_vec(),
             created_at_unix_ms: 42,
         })
@@ -6520,6 +6413,7 @@ async fn admin_session_import_endpoint_imports_recordings_and_updates_active_sta
             request_body: Vec::new(),
             response_status: 200,
             response_headers: vec![("content-type".to_owned(), b"application/json".to_vec())],
+            response_trailers: Vec::new(),
             response_body: br#"{"ok":true}"#.to_vec(),
             created_at_unix_ms: 42,
         })
@@ -7151,6 +7045,7 @@ async fn admin_recordings_endpoints_list_get_and_delete_recordings() {
             request_body: Vec::new(),
             response_status: 200,
             response_headers: vec![("content-type".to_owned(), b"application/json".to_vec())],
+            response_trailers: Vec::new(),
             response_body: br#"{"ok":true}"#.to_vec(),
             created_at_unix_ms: 10,
         })
@@ -7165,6 +7060,7 @@ async fn admin_recordings_endpoints_list_get_and_delete_recordings() {
             request_body: br#"{"token":"[REDACTED]"}"#.to_vec(),
             response_status: 201,
             response_headers: vec![("x-secret".to_owned(), b"[REDACTED]".to_vec())],
+            response_trailers: Vec::new(),
             response_body: br#"{"secret":"[REDACTED]"}"#.to_vec(),
             created_at_unix_ms: 20,
         })
@@ -7316,6 +7212,7 @@ async fn admin_session_prune_endpoint_prunes_retention_and_reports_deleted_count
             request_body: Vec::new(),
             response_status: 200,
             response_headers: Vec::new(),
+            response_trailers: Vec::new(),
             response_body: b"stale".to_vec(),
             created_at_unix_ms: now_unix_ms - (2 * 60 * 60 * 1_000),
         })
@@ -7330,6 +7227,7 @@ async fn admin_session_prune_endpoint_prunes_retention_and_reports_deleted_count
             request_body: Vec::new(),
             response_status: 200,
             response_headers: Vec::new(),
+            response_trailers: Vec::new(),
             response_body: b"fresh".to_vec(),
             created_at_unix_ms: now_unix_ms - (5 * 60 * 1_000),
         })
@@ -7425,6 +7323,7 @@ async fn background_retention_pruner_prunes_idle_sessions_and_refreshes_status_c
             request_body: Vec::new(),
             response_status: 200,
             response_headers: Vec::new(),
+            response_trailers: Vec::new(),
             response_body: b"stale".to_vec(),
             created_at_unix_ms: now_unix_ms - (2 * 60 * 60 * 1_000),
         })
@@ -7439,6 +7338,7 @@ async fn background_retention_pruner_prunes_idle_sessions_and_refreshes_status_c
             request_body: Vec::new(),
             response_status: 200,
             response_headers: Vec::new(),
+            response_trailers: Vec::new(),
             response_body: b"fresh".to_vec(),
             created_at_unix_ms: now_unix_ms - (5 * 60 * 1_000),
         })
@@ -9934,7 +9834,38 @@ async fn spawn_upstream_reset_then_success()
     (addr, move || join)
 }
 
-async fn spawn_grpc_upstream() -> (
+async fn assert_grpc_response(res: Response<Incoming>, status: &str) {
+    assert_eq!(res.version(), hyper::Version::HTTP_2);
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()[header::CONTENT_TYPE], "application/grpc");
+    for name in ["grpc-status", "grpc-message", "x-metadata"] {
+        assert!(
+            !res.headers().contains_key(name),
+            "{name} belongs in trailers"
+        );
+    }
+    let body = res.into_body().collect().await.unwrap();
+    let trailers = body
+        .trailers()
+        .expect("missing HTTP/2 gRPC response trailers");
+    assert_eq!(trailers["grpc-status"], status);
+    assert_eq!(
+        trailers.get_all("x-metadata").iter().collect::<Vec<_>>(),
+        ["first", "second"]
+    );
+    if status == "0" {
+        assert_eq!(trailers.len(), 3);
+        assert_eq!(&body.to_bytes()[..], b"\x00\x00\x00\x00\x00");
+    } else {
+        assert_eq!(trailers.len(), 4);
+        assert_eq!(trailers["grpc-message"], "invalid%20input");
+        assert!(body.to_bytes().is_empty());
+    }
+}
+
+async fn spawn_grpc_upstream(
+    status: &'static str,
+) -> (
     SocketAddr,
     mpsc::Receiver<CapturedRequest>,
     impl FnOnce() -> tokio::task::JoinHandle<()>,
@@ -9962,14 +9893,20 @@ async fn spawn_grpc_upstream() -> (
                 .await
                 .unwrap();
 
-                let mut res = Response::new(Full::new(Bytes::from_static(b"\x00\x00\x00\x00\x00")));
-                *res.status_mut() = StatusCode::OK;
-                res.headers_mut().insert(
-                    header::CONTENT_TYPE,
-                    HeaderValue::from_static("application/grpc"),
-                );
-                res.headers_mut()
-                    .insert("grpc-status", HeaderValue::from_static("0"));
+                let mut trailers = hyper::HeaderMap::new();
+                trailers.insert("grpc-status", HeaderValue::from_static(status));
+                trailers.append("x-metadata", HeaderValue::from_static("first"));
+                trailers.append("x-metadata", HeaderValue::from_static("second"));
+                let data = if status == "0" {
+                    Bytes::from_static(b"\x00\x00\x00\x00\x00")
+                } else {
+                    trailers.insert("grpc-message", HeaderValue::from_static("invalid%20input"));
+                    Bytes::new()
+                };
+                let res = Response::builder()
+                    .header(header::CONTENT_TYPE, "application/grpc")
+                    .body(Full::new(data).with_trailers(async move { Some(Ok(trailers)) }))
+                    .unwrap();
                 Ok::<_, hyper::Error>(res)
             }
         });
@@ -10232,6 +10169,7 @@ async fn seed_replay_get_recording(
         request_body: Vec::new(),
         response_status: 200,
         response_headers: vec![("content-type".to_owned(), b"text/plain".to_vec())],
+        response_trailers: Vec::new(),
         response_body: response_body.to_vec(),
         created_at_unix_ms: Recording::now_unix_ms().unwrap(),
     };
@@ -10258,6 +10196,7 @@ async fn seed_streaming_replay_recording(storage_root: &std::path::Path, session
         request_body: Vec::new(),
         response_status: 200,
         response_headers: vec![("content-type".to_owned(), b"text/event-stream".to_vec())],
+        response_trailers: Vec::new(),
         response_body,
         created_at_unix_ms: Recording::now_unix_ms().unwrap(),
     };

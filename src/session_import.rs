@@ -625,6 +625,7 @@ mod tests {
             request_body: Vec::new(),
             response_status: 200,
             response_headers: Vec::new(),
+            response_trailers: Vec::new(),
             response_body: b"ok".to_vec(),
             created_at_unix_ms,
         }

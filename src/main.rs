@@ -1736,6 +1736,7 @@ active_session = "{active_session}"
             request_body: Vec::new(),
             response_status: 200,
             response_headers: Vec::new(),
+            response_trailers: Vec::new(),
             response_body: format!("response:{uri}").into_bytes(),
             created_at_unix_ms,
         }
@@ -1821,6 +1822,11 @@ active_session = "{active_session}"
         let mut recording = recording_fixture("stream-key", "GET", "/v1/stream", 4242);
         recording.response_headers =
             vec![("content-type".to_owned(), b"text/event-stream".to_vec())];
+        let expected_trailers = vec![
+            ("x-binary".to_owned(), vec![0x80, 0xff]),
+            ("x-binary".to_owned(), b"second".to_vec()),
+        ];
+        recording.response_trailers = expected_trailers.clone();
         recording.response_body = b"data: first\n\ndata: second\n\ndata: done\n\n".to_vec();
         let recording_id = default_storage
             .insert_recording(recording)
@@ -1933,6 +1939,12 @@ active_session = "{active_session}"
             .expect("staging recordings should list");
         assert_eq!(summaries.len(), 1);
 
+        let imported = staging_storage
+            .get_recording_by_id(summaries[0].id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(imported.response_trailers, expected_trailers);
         let imported_chunks = staging_storage
             .get_response_chunks(summaries[0].id)
             .await
@@ -1972,11 +1984,10 @@ active_session = "{active_session}"
             response_chunks: Vec::new(),
             websocket_frames: Vec::new(),
         };
-        fs::write(
-            import_dir.join(&relative_recording_path),
-            serialize_export_fixture(format, &recording_document),
-        )
-        .expect("recording file should be written");
+        let legacy_bytes = serialize_export_fixture(format, &recording_document);
+        assert!(!String::from_utf8_lossy(&legacy_bytes).contains("response_trailers"));
+        fs::write(import_dir.join(&relative_recording_path), legacy_bytes)
+            .expect("recording file should be written");
 
         let manifest = ImportManifest {
             version: 1,
@@ -2023,6 +2034,12 @@ active_session = "{active_session}"
             .await
             .expect("imported recordings should list");
         assert_eq!(summaries.len(), 1);
+        let imported = staging_storage
+            .get_recording_by_id(summaries[0].id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(imported.response_trailers.is_empty());
         let chunks = staging_storage
             .get_response_chunks(summaries[0].id)
             .await

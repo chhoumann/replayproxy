@@ -1389,6 +1389,8 @@ struct AdminRequestDetails {
 struct AdminResponseDetails {
     status: u16,
     headers: Vec<(String, Vec<u8>)>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    trailers: Vec<(String, Vec<u8>)>,
     body: Vec<u8>,
 }
 
@@ -1441,6 +1443,7 @@ impl AdminRecordingResponse {
             response: AdminResponseDetails {
                 status: recording.response_status,
                 headers: recording.response_headers,
+                trailers: recording.response_trailers,
                 body: recording.response_body,
             },
         }
@@ -2381,6 +2384,7 @@ enum BodyReadOutcome {
 #[derive(Debug)]
 struct RecordedResponseBody {
     body_bytes: Bytes,
+    trailers: hyper::HeaderMap,
     chunks: Vec<ResponseChunk>,
 }
 
@@ -2430,10 +2434,17 @@ async fn read_response_body_with_chunks_with_limit(
     let mut buffered = Vec::new();
     let mut buffered_len = 0usize;
     let mut chunks = Vec::new();
+    let mut trailers = hyper::HeaderMap::new();
     while let Some(frame_result) = body.frame().await {
         let frame = frame_result.map_err(BodyReadError::Read)?;
-        let Ok(data) = frame.into_data() else {
-            continue;
+        let data = match frame.into_data() {
+            Ok(data) => data,
+            Err(frame) => {
+                if let Ok(map) = frame.into_trailers() {
+                    trailers = map;
+                }
+                continue;
+            }
         };
         let chunk_index = u32::try_from(chunks.len()).unwrap_or(u32::MAX);
         let offset_ms = u64::try_from(started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
@@ -2455,6 +2466,7 @@ async fn read_response_body_with_chunks_with_limit(
 
     Ok(ResponseBodyReadOutcome::Buffered(RecordedResponseBody {
         body_bytes: flatten_chunks(buffered, buffered_len),
+        trailers,
         chunks,
     }))
 }
@@ -2587,6 +2599,14 @@ fn bytes_limit_u64(limit_bytes: usize) -> u64 {
 fn boxed_full(body: impl Into<Bytes>) -> ProxyBody {
     Full::new(body.into())
         .map_err(|never| -> Box<dyn StdError + Send + Sync> { match never {} })
+        .boxed()
+}
+
+fn with_response_trailers(body: ProxyBody, trailers: hyper::HeaderMap) -> ProxyBody {
+    if trailers.is_empty() {
+        return body;
+    }
+    body.with_trailers(async move { Some(Ok(trailers)) })
         .boxed()
 }
 
@@ -3191,6 +3211,7 @@ async fn handle_proxy_request(
                         request_body: Vec::new(),
                         response_status: upstream_res.status().as_u16(),
                         response_headers: header_map_to_vec(upstream_res.headers()),
+                        response_trailers: Vec::new(),
                         response_body: Vec::new(),
                         created_at_unix_ms,
                     };
@@ -3808,13 +3829,12 @@ async fn handle_proxy_request(
         );
     }
 
-    let (body_bytes, response_chunks) = match read_response_body_with_chunks_with_limit(
-        body,
-        max_body_bytes,
-    )
-    .await
-    {
-        Ok(ResponseBodyReadOutcome::Buffered(recorded)) => (recorded.body_bytes, recorded.chunks),
+    let RecordedResponseBody {
+        body_bytes,
+        trailers,
+        chunks: response_chunks,
+    } = match read_response_body_with_chunks_with_limit(body, max_body_bytes).await {
+        Ok(ResponseBodyReadOutcome::Buffered(recorded)) => recorded,
         Ok(ResponseBodyReadOutcome::TooLarge {
             limit_bytes,
             prefetched,
@@ -3924,6 +3944,7 @@ async fn handle_proxy_request(
             request_body,
             response_status,
             response_headers,
+            response_trailers: header_map_to_vec(&trailers),
             response_body: body_bytes.to_vec(),
             created_at_unix_ms,
         };
@@ -3962,6 +3983,8 @@ async fn handle_proxy_request(
             redact_recording_headers(recording.request_headers, route.redact.as_ref());
         recording.response_headers =
             redact_recording_headers(recording.response_headers, route.redact.as_ref());
+        recording.response_trailers =
+            redact_recording_headers(recording.response_trailers, route.redact.as_ref());
         recording.request_body =
             redact_recording_body_json(recording.request_body.as_slice(), route.redact.as_ref());
         recording.response_body =
@@ -3991,7 +4014,10 @@ async fn handle_proxy_request(
 
     respond!(
         Some(upstream_latency),
-        Response::from_parts(parts, boxed_full(body_bytes))
+        Response::from_parts(
+            parts,
+            with_response_trailers(boxed_full(body_bytes), trailers)
+        )
     );
 }
 
@@ -4222,6 +4248,7 @@ fn response_from_recording(
     let Recording {
         response_status,
         response_headers,
+        response_trailers,
         response_body,
         ..
     } = recording;
@@ -4234,24 +4261,11 @@ fn response_from_recording(
         Some(chunks) if !chunks.is_empty() => boxed_replay_chunks(chunks, preserve_timing),
         _ => boxed_full(Bytes::from(response_body)),
     };
-    let mut response = Response::new(body);
+    let trailers = recorded_header_map(response_trailers);
+    let mut response = Response::new(with_response_trailers(body, trailers));
     *response.status_mut() =
         StatusCode::from_u16(response_status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-
-    for (name, value) in response_headers {
-        let Ok(header_name) = HeaderName::from_bytes(name.as_bytes()) else {
-            tracing::debug!("invalid header name in recording");
-            continue;
-        };
-        let Ok(header_value) = HeaderValue::from_bytes(&value) else {
-            tracing::debug!(
-                "invalid header value in recording for {}",
-                header_name.as_str()
-            );
-            continue;
-        };
-        response.headers_mut().append(header_name, header_value);
-    }
+    *response.headers_mut() = recorded_header_map(response_headers);
     strip_hop_by_hop_headers(response.headers_mut());
     if use_chunk_stream {
         response.headers_mut().remove(header::CONTENT_LENGTH);
@@ -6926,6 +6940,25 @@ fn hex_nibble(value: u8) -> Option<u8> {
     }
 }
 
+fn recorded_header_map(headers: Vec<(String, Vec<u8>)>) -> hyper::HeaderMap {
+    let mut map = hyper::HeaderMap::new();
+    for (name, value) in headers {
+        let Ok(header_name) = HeaderName::from_bytes(name.as_bytes()) else {
+            tracing::debug!("invalid header name in recording");
+            continue;
+        };
+        let Ok(header_value) = HeaderValue::from_bytes(&value) else {
+            tracing::debug!(
+                "invalid header value in recording for {}",
+                header_name.as_str()
+            );
+            continue;
+        };
+        map.append(header_name, header_value);
+    }
+    map
+}
+
 fn header_map_to_vec(headers: &hyper::HeaderMap) -> Vec<(String, Vec<u8>)> {
     headers
         .iter()
@@ -8014,6 +8047,7 @@ ca_key = "{}"
             request_body: Vec::new(),
             response_status: 200,
             response_headers: Vec::new(),
+            response_trailers: Vec::new(),
             response_body: b"older-matching".to_vec(),
             created_at_unix_ms: Recording::now_unix_ms().unwrap(),
         };

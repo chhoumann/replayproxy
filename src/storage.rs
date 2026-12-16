@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{config::Config, matching, session};
 
-const SCHEMA_VERSION: i32 = 7;
+const SCHEMA_VERSION: i32 = 8;
 const SQLITE_MAX_BIND_PARAMS: usize = 999;
 const QUERY_SUBSET_CHUNK_SIZE: usize = SQLITE_MAX_BIND_PARAMS - 1;
 
@@ -167,6 +167,8 @@ pub struct Recording {
     pub request_body: Vec<u8>,
     pub response_status: u16,
     pub response_headers: Vec<(String, Vec<u8>)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub response_trailers: Vec<(String, Vec<u8>)>,
     pub response_body: Vec<u8>,
     pub created_at_unix_ms: i64,
 }
@@ -708,6 +710,7 @@ fn migrate(conn: &mut Connection) -> anyhow::Result<()> {
                   request_body BLOB NOT NULL,
                   response_status INTEGER NOT NULL,
                   response_headers_json TEXT NOT NULL,
+                  response_trailers_json TEXT NOT NULL DEFAULT '[]',
                   response_body BLOB NOT NULL,
                   created_at_unix_ms INTEGER NOT NULL
                 );
@@ -763,43 +766,33 @@ fn migrate(conn: &mut Connection) -> anyhow::Result<()> {
                   ON recording_query_param_index(recording_id);
                 "#,
             )
-            .context("create sqlite schema v7")?;
+            .context("create sqlite schema v8")?;
 
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)
-                .context("set PRAGMA user_version=7")?;
+                .context("set PRAGMA user_version=8")?;
             Ok(())
         }
-        1 => {
-            migrate_v1_to_v2(conn)?;
-            migrate_v2_to_v3(conn)?;
-            migrate_v3_to_v4(conn)?;
-            migrate_v4_to_v5(conn)?;
-            migrate_v5_to_v6(conn)?;
-            migrate_v6_to_v7(conn)
+        1..=7 => {
+            if user_version == 1 {
+                migrate_v1_to_v2(conn)?;
+            }
+            if user_version <= 2 {
+                migrate_v2_to_v3(conn)?;
+            }
+            if user_version <= 3 {
+                migrate_v3_to_v4(conn)?;
+            }
+            if user_version <= 4 {
+                migrate_v4_to_v5(conn)?;
+            }
+            if user_version <= 5 {
+                migrate_v5_to_v6(conn)?;
+            }
+            if user_version <= 6 {
+                migrate_v6_to_v7(conn)?;
+            }
+            migrate_v7_to_v8(conn)
         }
-        2 => {
-            migrate_v2_to_v3(conn)?;
-            migrate_v3_to_v4(conn)?;
-            migrate_v4_to_v5(conn)?;
-            migrate_v5_to_v6(conn)?;
-            migrate_v6_to_v7(conn)
-        }
-        3 => {
-            migrate_v3_to_v4(conn)?;
-            migrate_v4_to_v5(conn)?;
-            migrate_v5_to_v6(conn)?;
-            migrate_v6_to_v7(conn)
-        }
-        4 => {
-            migrate_v4_to_v5(conn)?;
-            migrate_v5_to_v6(conn)?;
-            migrate_v6_to_v7(conn)
-        }
-        5 => {
-            migrate_v5_to_v6(conn)?;
-            migrate_v6_to_v7(conn)
-        }
-        6 => migrate_v6_to_v7(conn),
         SCHEMA_VERSION => Ok(()),
         _ => anyhow::bail!(
             "unsupported recordings.db schema version {user_version} (expected {SCHEMA_VERSION})"
@@ -930,6 +923,17 @@ fn migrate_v6_to_v7(conn: &mut Connection) -> anyhow::Result<()> {
     conn.pragma_update(None, "user_version", 7)
         .context("set PRAGMA user_version=7")?;
     Ok(())
+}
+
+fn migrate_v7_to_v8(conn: &mut Connection) -> anyhow::Result<()> {
+    let tx = conn.transaction()?;
+    tx.execute_batch(
+        "ALTER TABLE recordings ADD COLUMN response_trailers_json TEXT NOT NULL DEFAULT '[]';",
+    )
+    .context("migrate sqlite schema v7 -> v8")?;
+    tx.pragma_update(None, "user_version", 8)
+        .context("set PRAGMA user_version=8")?;
+    tx.commit().context("commit sqlite schema v8")
 }
 
 fn invalid_session_name(err: session::SessionNameError) -> SessionManagerError {
@@ -1300,6 +1304,8 @@ fn insert_recording_blocking(
         serde_json::to_string(&recording.request_headers).context("serialize request headers")?;
     let response_headers_json =
         serde_json::to_string(&recording.response_headers).context("serialize response headers")?;
+    let response_trailers_json = serde_json::to_string(&recording.response_trailers)
+        .context("serialize response trailers")?;
 
     let tx = conn
         .transaction()
@@ -1317,9 +1323,10 @@ fn insert_recording_blocking(
           request_body,
           response_status,
           response_headers_json,
+          response_trailers_json,
           response_body,
           created_at_unix_ms
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
         "#,
         params![
             recording.match_key,
@@ -1331,6 +1338,7 @@ fn insert_recording_blocking(
             recording.request_body,
             i64::from(recording.response_status),
             response_headers_json,
+            response_trailers_json,
             recording.response_body,
             recording.created_at_unix_ms,
         ],
@@ -1674,11 +1682,14 @@ fn deserialize_recording_at(row: &rusqlite::Row<'_>, offset: usize) -> anyhow::R
     let response_headers_json = row
         .get::<_, String>(offset + 6)
         .context("deserialize response_headers_json")?;
+    let response_trailers_json = row
+        .get::<_, String>(offset + 7)
+        .context("deserialize response_trailers_json")?;
     let response_body = row
-        .get::<_, Vec<u8>>(offset + 7)
+        .get::<_, Vec<u8>>(offset + 8)
         .context("deserialize response_body")?;
     let created_at_unix_ms = row
-        .get::<_, i64>(offset + 8)
+        .get::<_, i64>(offset + 9)
         .context("deserialize created_at_unix_ms")?;
 
     let request_headers = deserialize_headers(&request_headers_json, "request")?;
@@ -1693,6 +1704,8 @@ fn deserialize_recording_at(row: &rusqlite::Row<'_>, offset: usize) -> anyhow::R
         request_body,
         response_status,
         response_headers,
+        response_trailers: serde_json::from_str(&response_trailers_json)
+            .context("deserialize response trailers")?,
         response_body,
         created_at_unix_ms,
     })
@@ -1760,6 +1773,7 @@ fn get_recording_with_id_by_match_key_blocking(
               request_body,
               response_status,
               response_headers_json,
+              response_trailers_json,
               response_body,
               created_at_unix_ms
             FROM recordings
@@ -1807,6 +1821,7 @@ fn get_recording_by_id_from_conn(
               request_body,
               response_status,
               response_headers_json,
+              response_trailers_json,
               response_body,
               created_at_unix_ms
             FROM recordings
@@ -2111,6 +2126,7 @@ fn get_latest_recording_for_subset_chunk(
           request_body,
           response_status,
           response_headers_json,
+          response_trailers_json,
           response_body,
           created_at_unix_ms
         FROM recordings
@@ -2157,6 +2173,7 @@ fn get_recordings_by_match_key_blocking(
               request_body,
               response_status,
               response_headers_json,
+              response_trailers_json,
               response_body,
               created_at_unix_ms
             FROM recordings
@@ -2308,6 +2325,7 @@ mod tests {
             request_body: Vec::new(),
             response_status: 200,
             response_headers: Vec::new(),
+            response_trailers: Vec::new(),
             response_body: request_uri.as_bytes().to_vec(),
             created_at_unix_ms,
         }
@@ -2507,6 +2525,10 @@ max_age_hours = 1
                 ("x-response-binary".to_owned(), vec![0x80, 0xff, 0x40]),
                 ("cache-control".to_owned(), b"no-store".to_vec()),
             ],
+            response_trailers: vec![
+                ("x-binary".to_owned(), vec![0x80, 0xff]),
+                ("x-binary".to_owned(), vec![0x81]),
+            ],
             response_body: vec![0xff, 0x02, 0x01, 0x00],
             created_at_unix_ms: Recording::now_unix_ms().unwrap(),
         };
@@ -2533,6 +2555,7 @@ max_age_hours = 1
             request_body: Vec::new(),
             response_status: 200,
             response_headers: Vec::new(),
+            response_trailers: Vec::new(),
             response_body: Vec::new(),
             created_at_unix_ms: Recording::now_unix_ms().unwrap(),
         };
@@ -2621,6 +2644,7 @@ max_age_hours = 1
             request_body: Vec::new(),
             response_status: 101,
             response_headers: Vec::new(),
+            response_trailers: Vec::new(),
             response_body: Vec::new(),
             created_at_unix_ms: Recording::now_unix_ms().unwrap(),
         };
@@ -2773,6 +2797,7 @@ max_age_hours = 1
             request_body: Vec::new(),
             response_status: 200,
             response_headers: Vec::new(),
+            response_trailers: Vec::new(),
             response_body: b"older".to_vec(),
             created_at_unix_ms: Recording::now_unix_ms().unwrap(),
         };
@@ -2807,6 +2832,7 @@ max_age_hours = 1
             request_body: Vec::new(),
             response_status: 200,
             response_headers: Vec::new(),
+            response_trailers: Vec::new(),
             response_body: b"one".to_vec(),
             created_at_unix_ms: Recording::now_unix_ms().unwrap(),
         };
@@ -2848,6 +2874,7 @@ max_age_hours = 1
             request_body: Vec::new(),
             response_status: 200,
             response_headers: Vec::new(),
+            response_trailers: Vec::new(),
             response_body: b"body".to_vec(),
             created_at_unix_ms: Recording::now_unix_ms().unwrap(),
         };
@@ -2895,6 +2922,7 @@ max_age_hours = 1
             request_body: br#"{"prompt":"alpha"}"#.to_vec(),
             response_status: 200,
             response_headers: Vec::new(),
+            response_trailers: Vec::new(),
             response_body: br#"{"message":"chat-completion"}"#.to_vec(),
             created_at_unix_ms: Recording::now_unix_ms().unwrap(),
         };
@@ -2958,6 +2986,7 @@ max_age_hours = 1
             request_body: Vec::new(),
             response_status: 200,
             response_headers: Vec::new(),
+            response_trailers: Vec::new(),
             response_body: b"first".to_vec(),
             created_at_unix_ms: Recording::now_unix_ms().unwrap(),
         };
@@ -2991,6 +3020,7 @@ max_age_hours = 1
             request_body: Vec::new(),
             response_status: 200,
             response_headers: Vec::new(),
+            response_trailers: Vec::new(),
             response_body: Vec::new(),
             created_at_unix_ms: Recording::now_unix_ms().unwrap(),
         };
@@ -3032,6 +3062,7 @@ max_age_hours = 1
             request_body: Vec::new(),
             response_status: 101,
             response_headers: Vec::new(),
+            response_trailers: Vec::new(),
             response_body: Vec::new(),
             created_at_unix_ms: Recording::now_unix_ms().unwrap(),
         };
@@ -3079,6 +3110,7 @@ max_age_hours = 1
             request_body: Vec::new(),
             response_status: 200,
             response_headers: Vec::new(),
+            response_trailers: Vec::new(),
             response_body: b"body".to_vec(),
             created_at_unix_ms: Recording::now_unix_ms().unwrap(),
         };
@@ -3138,6 +3170,7 @@ max_age_hours = 1
             request_body: Vec::new(),
             response_status: 200,
             response_headers: Vec::new(),
+            response_trailers: Vec::new(),
             response_body: b"older".to_vec(),
             created_at_unix_ms: Recording::now_unix_ms().unwrap(),
         };
@@ -3182,6 +3215,7 @@ max_age_hours = 1
             request_body: Vec::new(),
             response_status: 200,
             response_headers: Vec::new(),
+            response_trailers: Vec::new(),
             response_body: b"older".to_vec(),
             created_at_unix_ms: Recording::now_unix_ms().unwrap(),
         };
@@ -3225,6 +3259,7 @@ max_age_hours = 1
             request_body: Vec::new(),
             response_status: 200,
             response_headers: Vec::new(),
+            response_trailers: Vec::new(),
             response_body: b"matching-two-params".to_vec(),
             created_at_unix_ms: Recording::now_unix_ms().unwrap(),
         };
@@ -3263,6 +3298,7 @@ max_age_hours = 1
             request_body: Vec::new(),
             response_status: 200,
             response_headers: Vec::new(),
+            response_trailers: Vec::new(),
             response_body: b"only-recording".to_vec(),
             created_at_unix_ms: Recording::now_unix_ms().unwrap(),
         };
@@ -3293,6 +3329,7 @@ max_age_hours = 1
             request_body: Vec::new(),
             response_status: 200,
             response_headers: Vec::new(),
+            response_trailers: Vec::new(),
             response_body: b"matched".to_vec(),
             created_at_unix_ms: Recording::now_unix_ms().unwrap(),
         };
@@ -3320,6 +3357,7 @@ max_age_hours = 1
             request_body: Vec::new(),
             response_status: 200,
             response_headers: Vec::new(),
+            response_trailers: Vec::new(),
             response_body: b"matched".to_vec(),
             created_at_unix_ms: Recording::now_unix_ms().unwrap(),
         };
@@ -3405,7 +3443,7 @@ max_age_hours = 1
         let storage = Storage::open(db_path).unwrap();
         let conn = rusqlite::Connection::open(storage.db_path()).unwrap();
         let user_version: i64 = conn.pragma_query_one(None, "user_version").unwrap();
-        assert_eq!(user_version, 7);
+        assert_eq!(user_version, 8);
 
         let query_norm: String = conn
             .query_row(
@@ -3468,7 +3506,7 @@ max_age_hours = 1
     }
 
     #[tokio::test]
-    async fn open_migrates_v2_schema_to_v7_streaming_and_websocket_tables() {
+    async fn open_migrates_v2_schema_to_v8_streaming_and_websocket_tables() {
         let temp_dir = tempfile::tempdir().unwrap();
         let db_path = temp_dir.path().join("recordings.db");
         let conn = rusqlite::Connection::open(&db_path).unwrap();
@@ -3501,7 +3539,7 @@ max_age_hours = 1
         let storage = Storage::open(db_path).unwrap();
         let conn = rusqlite::Connection::open(storage.db_path()).unwrap();
         let user_version: i64 = conn.pragma_query_one(None, "user_version").unwrap();
-        assert_eq!(user_version, 7);
+        assert_eq!(user_version, 8);
 
         let chunk_table_exists: i64 = conn
             .query_row(
@@ -3532,7 +3570,7 @@ max_age_hours = 1
     }
 
     #[tokio::test]
-    async fn open_migrates_v3_schema_to_v7_websocket_frame_table() {
+    async fn open_migrates_v3_schema_to_v8_websocket_frame_table() {
         let temp_dir = tempfile::tempdir().unwrap();
         let db_path = temp_dir.path().join("recordings.db");
         let conn = rusqlite::Connection::open(&db_path).unwrap();
@@ -3577,7 +3615,7 @@ max_age_hours = 1
         let storage = Storage::open(db_path).unwrap();
         let conn = rusqlite::Connection::open(storage.db_path()).unwrap();
         let user_version: i64 = conn.pragma_query_one(None, "user_version").unwrap();
-        assert_eq!(user_version, 7);
+        assert_eq!(user_version, 8);
 
         let websocket_frame_table_exists: i64 = conn
             .query_row(
@@ -3590,7 +3628,7 @@ max_age_hours = 1
     }
 
     #[tokio::test]
-    async fn open_migrates_v4_schema_to_v7_query_norm_fingerprints() {
+    async fn open_migrates_v4_schema_to_v8_query_norm_fingerprints() {
         let temp_dir = tempfile::tempdir().unwrap();
         let db_path = temp_dir.path().join("recordings.db");
         let conn = rusqlite::Connection::open(&db_path).unwrap();
@@ -3680,7 +3718,7 @@ max_age_hours = 1
         let storage = Storage::open(db_path).unwrap();
         let conn = rusqlite::Connection::open(storage.db_path()).unwrap();
         let user_version: i64 = conn.pragma_query_one(None, "user_version").unwrap();
-        assert_eq!(user_version, 7);
+        assert_eq!(user_version, 8);
 
         let query_norm: String = conn
             .query_row(
@@ -3705,7 +3743,7 @@ max_age_hours = 1
     }
 
     #[tokio::test]
-    async fn open_migrates_v5_schema_to_v7_query_param_counts() {
+    async fn open_migrates_v5_schema_to_v8_query_param_counts() {
         let temp_dir = tempfile::tempdir().unwrap();
         let db_path = temp_dir.path().join("recordings.db");
         let conn = rusqlite::Connection::open(&db_path).unwrap();
@@ -3826,7 +3864,7 @@ max_age_hours = 1
         let storage = Storage::open(db_path).unwrap();
         let conn = rusqlite::Connection::open(storage.db_path()).unwrap();
         let user_version: i64 = conn.pragma_query_one(None, "user_version").unwrap();
-        assert_eq!(user_version, 7);
+        assert_eq!(user_version, 8);
 
         let fingerprint_count: i64 = conn
             .query_row(
@@ -3866,7 +3904,7 @@ max_age_hours = 1
     }
 
     #[tokio::test]
-    async fn open_migrates_v6_schema_to_v7_query_param_index() {
+    async fn open_migrates_v6_schema_to_v8_query_param_index() {
         let temp_dir = tempfile::tempdir().unwrap();
         let db_path = temp_dir.path().join("recordings.db");
         let conn = rusqlite::Connection::open(&db_path).unwrap();
@@ -3962,7 +4000,7 @@ max_age_hours = 1
         let storage = Storage::open(db_path).unwrap();
         let conn = rusqlite::Connection::open(storage.db_path()).unwrap();
         let user_version: i64 = conn.pragma_query_one(None, "user_version").unwrap();
-        assert_eq!(user_version, 7);
+        assert_eq!(user_version, 8);
 
         let index_rows: i64 = conn
             .query_row(
@@ -3972,6 +4010,62 @@ max_age_hours = 1
             )
             .unwrap();
         assert_eq!(index_rows, 2);
+    }
+
+    #[tokio::test]
+    async fn open_migrates_v7_to_v8_without_losing_recordings() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let db_path = temp_dir.path().join("recordings.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            r#"
+                CREATE TABLE IF NOT EXISTS recordings (
+                  id INTEGER PRIMARY KEY AUTOINCREMENT,
+                  match_key TEXT NOT NULL,
+                  request_method TEXT NOT NULL,
+                  request_uri TEXT NOT NULL,
+                  request_query_norm TEXT NOT NULL DEFAULT '',
+                  request_query_param_count INTEGER NOT NULL DEFAULT 0,
+                  request_headers_json TEXT NOT NULL,
+                  request_body BLOB NOT NULL,
+                  response_status INTEGER NOT NULL,
+                  response_headers_json TEXT NOT NULL,
+                  response_body BLOB NOT NULL,
+                  created_at_unix_ms INTEGER NOT NULL
+                );
+
+                INSERT INTO recordings (
+                    id, match_key, request_method, request_uri, request_headers_json,
+                    request_body, response_status, response_headers_json, response_body, created_at_unix_ms
+                ) VALUES (42, 'legacy', 'POST', '/predict', '[]', X'01', 200, '[["x-bin",[255]]]', X'00FF', 123);
+                PRAGMA user_version = 7;
+            "#,
+        ).unwrap();
+        drop(conn);
+
+        let storage = Storage::open(db_path.clone()).unwrap();
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let version: i64 = conn.pragma_query_one(None, "user_version").unwrap();
+        assert_eq!(
+            version, 8,
+            "existing v7 databases must upgrade to schema v8"
+        );
+        let recording = storage.get_recording_by_id(42).await.unwrap().unwrap();
+        assert!(recording.response_trailers.is_empty());
+        assert_eq!(recording.match_key, "legacy");
+        assert_eq!(recording.request_body, [1]);
+        assert_eq!(
+            recording.response_headers,
+            [("x-bin".to_owned(), vec![255])]
+        );
+        assert_eq!(recording.response_body, [0, 255]);
+        assert_eq!(recording.created_at_unix_ms, 123);
+        drop(storage);
+        let reopened = Storage::open(db_path).unwrap();
+        assert_eq!(
+            reopened.get_recording_by_id(42).await.unwrap(),
+            Some(recording)
+        );
     }
 
     #[tokio::test]

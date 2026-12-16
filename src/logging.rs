@@ -54,6 +54,18 @@ fn resolve_log_format(config: &Config) -> LogFormat {
         .unwrap_or(LogFormat::Json)
 }
 
+/// Tests capture logs with thread-scoped subscribers while other tests run in parallel. tracing
+/// caches callsite interest and the max enabled level process-wide, and concurrent subscriber
+/// changes can leave a stale cache that drops events meant for a live scoped subscriber. A global
+/// registry without layers is interested in everything, which keeps every cached value permissive.
+#[cfg(test)]
+pub(crate) fn install_test_global_subscriber() {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
+    });
+}
+
 #[cfg(test)]
 mod tests {
     use super::{resolve_log_format, resolve_log_level};
@@ -119,6 +131,7 @@ format = "pretty"
 
     #[test]
     fn json_formatter_includes_required_fields() {
+        super::install_test_global_subscriber();
         let writer = SharedWriter::default();
         let subscriber = tracing_subscriber::fmt()
             .with_max_level(LevelFilter::INFO)

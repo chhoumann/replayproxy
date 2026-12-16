@@ -1,6 +1,9 @@
 use std::{
     fs,
+    num::NonZeroUsize,
+    ops::{Deref, DerefMut},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex, PoisonError},
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -16,8 +19,100 @@ const QUERY_SUBSET_CHUNK_SIZE: usize = SQLITE_MAX_BIND_PARAMS - 1;
 
 #[derive(Debug, Clone)]
 pub struct Storage {
-    db_path: PathBuf,
+    connections: ConnectionPool,
     retention: StorageRetentionPolicy,
+}
+
+/// Idle SQLite connections shared by every clone of a `Storage`.
+///
+/// Opening a connection per operation is expensive: closing the last connection to a WAL
+/// database checkpoints and truncates the WAL, which costs fsyncs on every write.
+#[derive(Debug, Clone)]
+struct ConnectionPool {
+    inner: Arc<ConnectionPoolInner>,
+}
+
+#[derive(Debug)]
+struct ConnectionPoolInner {
+    path: PathBuf,
+    idle: Mutex<Vec<Connection>>,
+    max_idle: usize,
+}
+
+impl ConnectionPool {
+    fn new(path: PathBuf) -> Self {
+        // SQLite work runs on CPU-bound blocking threads, so keeping more idle connections than
+        // CPUs only holds file descriptors and page cache without adding parallelism.
+        let max_idle = std::thread::available_parallelism().map_or(1, NonZeroUsize::get);
+        Self {
+            inner: Arc::new(ConnectionPoolInner {
+                path,
+                idle: Mutex::new(Vec::new()),
+                max_idle,
+            }),
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.inner.path
+    }
+
+    fn get(&self) -> anyhow::Result<PooledConnection<'_>> {
+        let idle = self
+            .inner
+            .idle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop();
+        let conn = match idle {
+            Some(conn) => conn,
+            None => open_connection(&self.inner.path)?,
+        };
+        Ok(PooledConnection {
+            pool: self,
+            conn: Some(conn),
+        })
+    }
+}
+
+struct PooledConnection<'a> {
+    pool: &'a ConnectionPool,
+    conn: Option<Connection>,
+}
+
+impl Deref for PooledConnection<'_> {
+    type Target = Connection;
+
+    fn deref(&self) -> &Connection {
+        self.conn
+            .as_ref()
+            .expect("pooled connection is present until drop")
+    }
+}
+
+impl DerefMut for PooledConnection<'_> {
+    fn deref_mut(&mut self) -> &mut Connection {
+        self.conn
+            .as_mut()
+            .expect("pooled connection is present until drop")
+    }
+}
+
+impl Drop for PooledConnection<'_> {
+    fn drop(&mut self) {
+        let Some(conn) = self.conn.take() else {
+            return;
+        };
+        let mut idle = self
+            .pool
+            .inner
+            .idle
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if idle.len() < self.pool.inner.max_idle {
+            idle.push(conn);
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -217,13 +312,16 @@ impl Storage {
                 .with_context(|| format!("create storage dir {}", parent.display()))?;
         }
 
-        let storage = Self { db_path, retention };
+        let storage = Self {
+            connections: ConnectionPool::new(db_path),
+            retention,
+        };
         storage.init()?;
         Ok(storage)
     }
 
     pub fn db_path(&self) -> &Path {
-        &self.db_path
+        self.connections.path()
     }
 
     pub async fn insert_recording(&self, recording: Recording) -> anyhow::Result<i64> {
@@ -235,10 +333,10 @@ impl Storage {
         recording: Recording,
         request_query_norm: Option<String>,
     ) -> anyhow::Result<i64> {
-        let db_path = self.db_path.clone();
+        let connections = self.connections.clone();
         let retention = self.retention;
         tokio::task::spawn_blocking(move || {
-            insert_recording_blocking(&db_path, recording, request_query_norm, retention)
+            insert_recording_blocking(&connections, recording, request_query_norm, retention)
         })
         .await
         .context("join insert_recording task")?
@@ -253,9 +351,9 @@ impl Storage {
             return Ok(());
         }
 
-        let db_path = self.db_path.clone();
+        let connections = self.connections.clone();
         tokio::task::spawn_blocking(move || {
-            insert_response_chunks_blocking(&db_path, recording_id, chunks)
+            insert_response_chunks_blocking(&connections, recording_id, chunks)
         })
         .await
         .context("join insert_response_chunks task")?
@@ -270,9 +368,9 @@ impl Storage {
             return Ok(());
         }
 
-        let db_path = self.db_path.clone();
+        let connections = self.connections.clone();
         tokio::task::spawn_blocking(move || {
-            insert_websocket_frames_blocking(&db_path, recording_id, frames)
+            insert_websocket_frames_blocking(&connections, recording_id, frames)
         })
         .await
         .context("join insert_websocket_frames task")?
@@ -290,10 +388,10 @@ impl Storage {
         &self,
         match_key: &str,
     ) -> anyhow::Result<Option<StoredRecording>> {
-        let db_path = self.db_path.clone();
+        let connections = self.connections.clone();
         let match_key = match_key.to_owned();
         tokio::task::spawn_blocking(move || {
-            get_recording_with_id_by_match_key_blocking(&db_path, &match_key)
+            get_recording_with_id_by_match_key_blocking(&connections, &match_key)
         })
         .await
         .context("join get_recording_with_id_by_match_key task")?
@@ -303,10 +401,10 @@ impl Storage {
         &self,
         match_key: &str,
     ) -> anyhow::Result<Vec<Recording>> {
-        let db_path = self.db_path.clone();
+        let connections = self.connections.clone();
         let match_key = match_key.to_owned();
         tokio::task::spawn_blocking(move || {
-            get_recordings_by_match_key_blocking(&db_path, &match_key)
+            get_recordings_by_match_key_blocking(&connections, &match_key)
         })
         .await
         .context("join get_recordings_by_match_key task")?
@@ -316,30 +414,36 @@ impl Storage {
         &self,
         recording_id: i64,
     ) -> anyhow::Result<Option<Recording>> {
-        let db_path = self.db_path.clone();
-        tokio::task::spawn_blocking(move || get_recording_by_id_blocking(&db_path, recording_id))
-            .await
-            .context("join get_recording_by_id task")?
+        let connections = self.connections.clone();
+        tokio::task::spawn_blocking(move || {
+            get_recording_by_id_blocking(&connections, recording_id)
+        })
+        .await
+        .context("join get_recording_by_id task")?
     }
 
     pub async fn get_response_chunks(
         &self,
         recording_id: i64,
     ) -> anyhow::Result<Vec<ResponseChunk>> {
-        let db_path = self.db_path.clone();
-        tokio::task::spawn_blocking(move || get_response_chunks_blocking(&db_path, recording_id))
-            .await
-            .context("join get_response_chunks task")?
+        let connections = self.connections.clone();
+        tokio::task::spawn_blocking(move || {
+            get_response_chunks_blocking(&connections, recording_id)
+        })
+        .await
+        .context("join get_response_chunks task")?
     }
 
     pub async fn get_websocket_frames(
         &self,
         recording_id: i64,
     ) -> anyhow::Result<Vec<WebSocketFrame>> {
-        let db_path = self.db_path.clone();
-        tokio::task::spawn_blocking(move || get_websocket_frames_blocking(&db_path, recording_id))
-            .await
-            .context("join get_websocket_frames task")?
+        let connections = self.connections.clone();
+        tokio::task::spawn_blocking(move || {
+            get_websocket_frames_blocking(&connections, recording_id)
+        })
+        .await
+        .context("join get_websocket_frames task")?
     }
 
     pub async fn get_latest_recording_by_match_key_and_query_subset(
@@ -361,11 +465,11 @@ impl Storage {
         match_key: &str,
         subset_query_normalizations: Vec<String>,
     ) -> anyhow::Result<Option<StoredRecording>> {
-        let db_path = self.db_path.clone();
+        let connections = self.connections.clone();
         let match_key = match_key.to_owned();
         tokio::task::spawn_blocking(move || {
             get_latest_recording_with_id_by_match_key_and_query_subset_blocking(
-                &db_path,
+                &connections,
                 &match_key,
                 &subset_query_normalizations,
             )
@@ -410,12 +514,12 @@ impl Storage {
         match_key: &str,
         request_query: Option<&str>,
     ) -> anyhow::Result<SubsetScanLookupResultWithId> {
-        let db_path = self.db_path.clone();
+        let connections = self.connections.clone();
         let match_key = match_key.to_owned();
         let request_query = request_query.map(str::to_owned);
         tokio::task::spawn_blocking(move || {
             get_latest_recording_with_id_by_match_key_and_query_subset_scan_with_stats_blocking(
-                &db_path,
+                &connections,
                 &match_key,
                 request_query.as_deref(),
             )
@@ -436,8 +540,8 @@ impl Storage {
         }
 
         let (offset, limit) = validate_pagination(offset, limit)?;
-        let db_path = self.db_path.clone();
-        tokio::task::spawn_blocking(move || list_recordings_blocking(&db_path, offset, limit))
+        let connections = self.connections.clone();
+        tokio::task::spawn_blocking(move || list_recordings_blocking(&connections, offset, limit))
             .await
             .context("join list_recordings task")?
     }
@@ -453,38 +557,38 @@ impl Storage {
         }
 
         let (offset, limit) = validate_pagination(offset, limit)?;
-        let db_path = self.db_path.clone();
+        let connections = self.connections.clone();
         tokio::task::spawn_blocking(move || {
-            search_recordings_blocking(&db_path, &search, offset, limit)
+            search_recordings_blocking(&connections, &search, offset, limit)
         })
         .await
         .context("join search_recordings task")?
     }
 
     pub async fn delete_recording(&self, id: i64) -> anyhow::Result<bool> {
-        let db_path = self.db_path.clone();
-        tokio::task::spawn_blocking(move || delete_recording_blocking(&db_path, id))
+        let connections = self.connections.clone();
+        tokio::task::spawn_blocking(move || delete_recording_blocking(&connections, id))
             .await
             .context("join delete_recording task")?
     }
 
     pub async fn count_recordings(&self) -> anyhow::Result<u64> {
-        let db_path = self.db_path.clone();
-        tokio::task::spawn_blocking(move || count_recordings_blocking(&db_path))
+        let connections = self.connections.clone();
+        tokio::task::spawn_blocking(move || count_recordings_blocking(&connections))
             .await
             .context("join count_recordings task")?
     }
 
     pub async fn prune_retention(&self) -> anyhow::Result<u64> {
-        let db_path = self.db_path.clone();
+        let connections = self.connections.clone();
         let retention = self.retention;
-        tokio::task::spawn_blocking(move || prune_retention_blocking(&db_path, retention))
+        tokio::task::spawn_blocking(move || prune_retention_blocking(&connections, retention))
             .await
             .context("join prune_retention task")?
     }
 
     fn init(&self) -> anyhow::Result<()> {
-        let mut conn = open_connection(&self.db_path)?;
+        let mut conn = self.connections.get()?;
         migrate(&mut conn)?;
         Ok(())
     }
@@ -1178,12 +1282,12 @@ fn insert_recording_query_param_index_rows(
 }
 
 fn insert_recording_blocking(
-    path: &Path,
+    connections: &ConnectionPool,
     recording: Recording,
     request_query_norm: Option<String>,
     retention: StorageRetentionPolicy,
 ) -> anyhow::Result<i64> {
-    let mut conn = open_connection(path)?;
+    let mut conn = connections.get()?;
     let match_key = recording.match_key.clone();
     let request_query_norm = request_query_norm
         .unwrap_or_else(|| normalized_query_from_request_uri(&recording.request_uri));
@@ -1299,8 +1403,11 @@ fn enforce_max_age(tx: &rusqlite::Transaction<'_>, max_age_ms: i64) -> anyhow::R
     u64::try_from(deleted).context("convert max_age retention delete count")
 }
 
-fn prune_retention_blocking(path: &Path, retention: StorageRetentionPolicy) -> anyhow::Result<u64> {
-    let mut conn = open_connection(path)?;
+fn prune_retention_blocking(
+    connections: &ConnectionPool,
+    retention: StorageRetentionPolicy,
+) -> anyhow::Result<u64> {
+    let mut conn = connections.get()?;
     let tx = conn
         .transaction()
         .context("open retention prune transaction")?;
@@ -1310,11 +1417,11 @@ fn prune_retention_blocking(path: &Path, retention: StorageRetentionPolicy) -> a
 }
 
 fn insert_response_chunks_blocking(
-    path: &Path,
+    connections: &ConnectionPool,
     recording_id: i64,
     chunks: Vec<ResponseChunk>,
 ) -> anyhow::Result<()> {
-    let mut conn = open_connection(path)?;
+    let mut conn = connections.get()?;
     let tx = conn
         .transaction()
         .context("open response chunk transaction")?;
@@ -1379,11 +1486,11 @@ fn websocket_message_type_from_db_value(value: &str) -> anyhow::Result<WebSocket
 }
 
 fn insert_websocket_frames_blocking(
-    path: &Path,
+    connections: &ConnectionPool,
     recording_id: i64,
     frames: Vec<WebSocketFrame>,
 ) -> anyhow::Result<()> {
-    let mut conn = open_connection(path)?;
+    let mut conn = connections.get()?;
     let tx = conn
         .transaction()
         .context("open websocket frame transaction")?;
@@ -1422,10 +1529,10 @@ fn insert_websocket_frames_blocking(
 }
 
 fn get_response_chunks_blocking(
-    path: &Path,
+    connections: &ConnectionPool,
     recording_id: i64,
 ) -> anyhow::Result<Vec<ResponseChunk>> {
-    let conn = open_connection(path)?;
+    let conn = connections.get()?;
     let mut stmt = conn
         .prepare(
             r#"
@@ -1472,10 +1579,10 @@ fn get_response_chunks_blocking(
 }
 
 fn get_websocket_frames_blocking(
-    path: &Path,
+    connections: &ConnectionPool,
     recording_id: i64,
 ) -> anyhow::Result<Vec<WebSocketFrame>> {
-    let conn = open_connection(path)?;
+    let conn = connections.get()?;
     let mut stmt = conn
         .prepare(
             r#"
@@ -1636,10 +1743,10 @@ fn deserialize_recording_summary_at(
 }
 
 fn get_recording_with_id_by_match_key_blocking(
-    path: &Path,
+    connections: &ConnectionPool,
     match_key: &str,
 ) -> anyhow::Result<Option<StoredRecording>> {
-    let conn = open_connection(path)?;
+    let conn = connections.get()?;
 
     let mut stmt = conn
         .prepare(
@@ -1678,10 +1785,10 @@ fn get_recording_with_id_by_match_key_blocking(
 }
 
 fn get_recording_by_id_blocking(
-    path: &Path,
+    connections: &ConnectionPool,
     recording_id: i64,
 ) -> anyhow::Result<Option<Recording>> {
-    let conn = open_connection(path)?;
+    let conn = connections.get()?;
     get_recording_by_id_from_conn(&conn, recording_id)
 }
 
@@ -1912,11 +2019,11 @@ fn find_subset_match_with_legacy_scan(
 }
 
 fn get_latest_recording_with_id_by_match_key_and_query_subset_scan_with_stats_blocking(
-    path: &Path,
+    connections: &ConnectionPool,
     match_key: &str,
     request_query: Option<&str>,
 ) -> anyhow::Result<SubsetScanLookupResultWithId> {
-    let conn = open_connection(path)?;
+    let conn = connections.get()?;
     let request_query_param_count = i64::try_from(matching::query_param_count(request_query))
         .context("request_query_param_count exceeds sqlite integer range")?;
     let parsed_request_query = matching::ParsedSubsetQuery::from_query(request_query);
@@ -1959,7 +2066,7 @@ fn get_latest_recording_with_id_by_match_key_and_query_subset_scan_with_stats_bl
 }
 
 fn get_latest_recording_with_id_by_match_key_and_query_subset_blocking(
-    path: &Path,
+    connections: &ConnectionPool,
     match_key: &str,
     subset_query_normalizations: &[String],
 ) -> anyhow::Result<Option<StoredRecording>> {
@@ -1967,7 +2074,7 @@ fn get_latest_recording_with_id_by_match_key_and_query_subset_blocking(
         return Ok(None);
     }
 
-    let conn = open_connection(path)?;
+    let conn = connections.get()?;
     let mut latest: Option<StoredRecording> = None;
 
     for subset_chunk in subset_query_normalizations.chunks(QUERY_SUBSET_CHUNK_SIZE) {
@@ -2034,10 +2141,10 @@ fn get_latest_recording_for_subset_chunk(
 }
 
 fn get_recordings_by_match_key_blocking(
-    path: &Path,
+    connections: &ConnectionPool,
     match_key: &str,
 ) -> anyhow::Result<Vec<Recording>> {
-    let conn = open_connection(path)?;
+    let conn = connections.get()?;
 
     let mut stmt = conn
         .prepare(
@@ -2072,11 +2179,11 @@ fn get_recordings_by_match_key_blocking(
 }
 
 fn list_recordings_blocking(
-    path: &Path,
+    connections: &ConnectionPool,
     offset: i64,
     limit: i64,
 ) -> anyhow::Result<Vec<RecordingSummary>> {
-    let conn = open_connection(path)?;
+    let conn = connections.get()?;
     let mut stmt = conn
         .prepare(
             r#"
@@ -2106,12 +2213,12 @@ fn list_recordings_blocking(
 }
 
 fn search_recordings_blocking(
-    path: &Path,
+    connections: &ConnectionPool,
     search: &RecordingSearch,
     offset: i64,
     limit: i64,
 ) -> anyhow::Result<Vec<RecordingSummary>> {
-    let conn = open_connection(path)?;
+    let conn = connections.get()?;
     let method = search
         .method
         .as_deref()
@@ -2166,16 +2273,16 @@ fn search_recordings_blocking(
     Ok(summaries)
 }
 
-fn delete_recording_blocking(path: &Path, id: i64) -> anyhow::Result<bool> {
-    let conn = open_connection(path)?;
+fn delete_recording_blocking(connections: &ConnectionPool, id: i64) -> anyhow::Result<bool> {
+    let conn = connections.get()?;
     let deleted = conn
         .execute("DELETE FROM recordings WHERE id = ?1", params![id])
         .context("delete recording by id")?;
     Ok(deleted == 1)
 }
 
-fn count_recordings_blocking(path: &Path) -> anyhow::Result<u64> {
-    let conn = open_connection(path)?;
+fn count_recordings_blocking(connections: &ConnectionPool) -> anyhow::Result<u64> {
+    let conn = connections.get()?;
     let count: i64 = conn
         .query_row("SELECT COUNT(*) FROM recordings", [], |row| row.get(0))
         .context("count recordings")?;

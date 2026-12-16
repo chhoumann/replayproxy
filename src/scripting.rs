@@ -193,12 +193,18 @@ fn run_message_script<T>(
             script_context_error(route_ref, hook.hook_name, script_label, "set globals", err)
         })?;
 
-    lua.load(script_source)
+    let chunk = lua
+        .load(script_source)
         .set_name(script_label)
-        .exec()
+        .into_function()
         .map_err(|err| {
-            script_context_error(route_ref, hook.hook_name, script_label, "execute", err)
+            script_context_error(route_ref, hook.hook_name, script_label, "compile", err)
         })?;
+    // The limit covers only the script's own execution, not VM setup and compilation.
+    arm_execution_limit(&lua);
+    chunk.call::<()>(()).map_err(|err| {
+        script_context_error(route_ref, hook.hook_name, script_label, "execute", err)
+    })?;
 
     let transform_fn: Option<Function> = globals.get(TRANSFORM_FUNCTION_NAME).map_err(|err| {
         script_context_error(
@@ -288,6 +294,10 @@ fn prepare_script_runtime(
             )
         })?;
 
+    Ok(lua)
+}
+
+fn arm_execution_limit(lua: &Lua) {
     let timeout_deadline = Instant::now() + LUA_SCRIPT_TIMEOUT;
     lua.set_interrupt(move |_| {
         if Instant::now() >= timeout_deadline {
@@ -298,8 +308,6 @@ fn prepare_script_runtime(
         }
         Ok(VmState::Continue)
     });
-
-    Ok(lua)
 }
 
 fn request_to_lua_table(lua: &Lua, request: &ScriptRequest) -> mlua::Result<Table> {

@@ -77,10 +77,10 @@ impl Config {
                     config.source_path = Some(resolved_path);
                     config
                 })
-                .map_err(|err| {
+                .map_err(|_| {
                     anyhow::anyhow!(
                         "parse config from {source}: {}\n{}",
-                        summarize_config_parse_error(&err),
+                        summarize_config_parse_error(&toml),
                         format_attempted_sources(&attempted_sources)
                     )
                 });
@@ -209,12 +209,32 @@ fn format_attempted_sources(attempted_sources: &[&str]) -> String {
     message
 }
 
-fn summarize_config_parse_error(err: &anyhow::Error) -> &'static str {
-    if err.to_string().starts_with("parse config TOML:") {
-        "invalid TOML syntax"
-    } else {
-        "invalid configuration values"
+/// Describes why a config file failed to load by category and location only. Parser and
+/// validation messages can echo raw values such as API tokens, so they are not included.
+fn summarize_config_parse_error(toml_source: &str) -> String {
+    let location = |err: &toml::de::Error| {
+        err.span()
+            .map(|span| {
+                let before = &toml_source[..span.start];
+                let line = before.matches('\n').count() + 1;
+                let column = before
+                    .rsplit('\n')
+                    .next()
+                    .unwrap_or_default()
+                    .chars()
+                    .count()
+                    + 1;
+                format!(" at line {line}, column {column}")
+            })
+            .unwrap_or_default()
+    };
+    if let Err(err) = toml::from_str::<toml::Table>(toml_source) {
+        return format!("invalid TOML syntax{}", location(&err));
     }
+    if let Err(err) = toml::from_str::<Config>(toml_source) {
+        return format!("unknown or mistyped setting{}", location(&err));
+    }
+    "invalid configuration values".to_owned()
 }
 
 impl FromStr for Config {
@@ -2014,6 +2034,41 @@ api_token = {secret}
         assert!(
             !err.to_string().contains(&config_path.display().to_string()),
             "err leaked raw config path: {err}"
+        );
+    }
+
+    #[test]
+    fn load_errors_locate_unknown_and_mistyped_settings_without_echoing_values() {
+        let temp = tempdir().expect("tempdir should create");
+        let config_path = temp.path().join("replayproxy.toml");
+        let secret = "sk_live_super_secret_value";
+
+        fs::write(
+            &config_path,
+            "[proxy]\nlisten = \"127.0.0.1:0\"\nbogus_key = 1\n",
+        )
+        .expect("config file should be written");
+        let err = Config::load(Some(config_path.as_path())).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("unknown or mistyped setting at line 3, column 1"),
+            "err: {err}"
+        );
+
+        fs::write(
+            &config_path,
+            format!("[proxy]\nlisten = \"127.0.0.1:0\"\nadmin_port = \"{secret}\"\n"),
+        )
+        .expect("config file should be written");
+        let err = Config::load(Some(config_path.as_path())).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("unknown or mistyped setting at line 3, column 14"),
+            "err: {err}"
+        );
+        assert!(
+            !err.to_string().contains(secret),
+            "err leaked secret-like content: {err}"
         );
     }
 

@@ -52,6 +52,7 @@ use tokio::{
     time::{Instant as TokioInstant, MissedTickBehavior, Sleep},
 };
 use tokio_rustls::TlsAcceptor;
+use tracing::Instrument as _;
 
 #[cfg(feature = "scripting")]
 use crate::scripting::{
@@ -2781,7 +2782,7 @@ fn grpc_uncompressed_message_frames(body: &[u8]) -> anyhow::Result<Vec<&[u8]>> {
 }
 
 async fn proxy_handler(
-    mut req: Request<Incoming>,
+    req: Request<Incoming>,
     state: Arc<ProxyState>,
 ) -> Result<Response<ProxyBody>, Infallible> {
     state
@@ -2796,7 +2797,6 @@ async fn proxy_handler(
         req.uri().path()
     };
     let request_runtime_config = state.request_runtime_config(route_lookup_path);
-    let max_body_bytes = request_runtime_config.max_body_bytes;
     let request_url = format_request_url_for_logging(
         req.uri(),
         state.request_url_log_mode,
@@ -2810,7 +2810,25 @@ async fn proxy_handler(
         method = %request_method,
         url = %request_url,
     );
-    let _request_span_guard = request_span.enter();
+    handle_proxy_request(
+        req,
+        state,
+        request_method,
+        request_runtime_config,
+        request_url,
+    )
+    .instrument(request_span)
+    .await
+}
+
+async fn handle_proxy_request(
+    mut req: Request<Incoming>,
+    state: Arc<ProxyState>,
+    request_method: String,
+    request_runtime_config: RequestRuntimeConfig,
+    request_url: String,
+) -> Result<Response<ProxyBody>, Infallible> {
+    let max_body_bytes = request_runtime_config.max_body_bytes;
 
     let mut route_ref: Option<&str> = None;
     let mut mode: Option<RouteMode> = None;
@@ -3471,7 +3489,7 @@ async fn proxy_handler(
     #[cfg(feature = "scripting")]
     if let Some(script) = route.transform.on_request.as_ref()
         && let Err(err) =
-            apply_on_request_script(&route.route_ref, script, &mut parts, &mut body_bytes)
+            apply_on_request_script(&route.route_ref, script, &mut parts, &mut body_bytes).await
     {
         tracing::debug!("failed to run on_request script: {err}");
         respond!(
@@ -3848,7 +3866,7 @@ async fn proxy_handler(
     #[cfg(feature = "scripting")]
     if let Some(script) = route.transform.on_response.as_ref()
         && let Err(err) =
-            apply_on_response_script(&route.route_ref, script, &mut parts, &mut body_bytes)
+            apply_on_response_script(&route.route_ref, script, &mut parts, &mut body_bytes).await
     {
         tracing::debug!("failed to run on_response script: {err}");
         respond!(
@@ -3927,7 +3945,7 @@ async fn proxy_handler(
 
         #[cfg(feature = "scripting")]
         if let Some(script) = route.transform.on_record.as_ref()
-            && let Err(err) = apply_on_record_script(&route.route_ref, script, &mut recording)
+            && let Err(err) = apply_on_record_script(&route.route_ref, script, &mut recording).await
         {
             tracing::debug!("failed to run on_record script: {err}");
             respond!(
@@ -4187,6 +4205,7 @@ async fn response_from_stored_recording(
             &mut recording,
             &mut response_chunks,
         )
+        .await
     {
         tracing::debug!("failed to run on_replay script: {err}");
         return proxy_simple_response(StatusCode::INTERNAL_SERVER_ERROR, "on_replay script failed");
@@ -4421,11 +4440,14 @@ fn use_http2_prior_knowledge_upstream(upstream_req: &Request<ProxyBody>) -> bool
 
 async fn send_upstream_request(
     state: &ProxyState,
-    upstream_req: Request<ProxyBody>,
+    mut upstream_req: Request<ProxyBody>,
 ) -> Result<Response<Incoming>, LegacyClientError> {
     if use_http2_prior_knowledge_upstream(&upstream_req) {
         return state.h2_upstream_client.request(upstream_req).await;
     }
+    // The upstream connection's protocol comes from TLS ALPN, not from the client's connection,
+    // so an HTTP/2 client must still be able to reach an HTTP/1.1-only upstream.
+    *upstream_req.version_mut() = hyper::Version::HTTP_11;
     state.client.request(upstream_req).await
 }
 
@@ -5145,8 +5167,28 @@ fn set_host_header(headers: &mut hyper::HeaderMap, uri: &Uri) {
     }
 }
 
+/// Lua hooks are synchronous and may run until their execution limit, so they run on the
+/// blocking pool instead of stalling an async worker that serves other connections.
 #[cfg(feature = "scripting")]
-fn apply_on_request_script(
+async fn run_script_off_runtime<T: Send + 'static>(
+    route_ref: &str,
+    script: &LoadedScript,
+    mut message: T,
+    run: fn(&str, &str, &str, &mut T) -> anyhow::Result<()>,
+) -> anyhow::Result<T> {
+    let route_ref = route_ref.to_owned();
+    let label = script.path.display().to_string();
+    let source = Arc::clone(&script.source);
+    tokio::task::spawn_blocking(move || {
+        run(&route_ref, &label, &source, &mut message)?;
+        Ok(message)
+    })
+    .await
+    .map_err(|err| anyhow::anyhow!("join script task: {err}"))?
+}
+
+#[cfg(feature = "scripting")]
+async fn apply_on_request_script(
     route_ref: &str,
     script: &LoadedScript,
     parts: &mut hyper::http::request::Parts,
@@ -5156,18 +5198,13 @@ fn apply_on_request_script(
         utf8_headers: request_utf8_headers,
         binary_headers: request_binary_headers,
     } = script_headers_from_http(&parts.headers);
-    let mut request = ScriptRequest::new(
+    let request = ScriptRequest::new(
         parts.method.to_string(),
         parts.uri.to_string(),
         request_utf8_headers,
         body_bytes.to_vec(),
     );
-    run_on_request_script(
-        route_ref,
-        &script.path.display().to_string(),
-        script.source.as_ref(),
-        &mut request,
-    )?;
+    let request = run_script_off_runtime(route_ref, script, request, run_on_request_script).await?;
 
     parts.method = Method::from_bytes(request.method.as_bytes()).map_err(|err| {
         anyhow::anyhow!("apply transformed request method for route `{route_ref}`: {err}")
@@ -5186,7 +5223,7 @@ fn apply_on_request_script(
 }
 
 #[cfg(feature = "scripting")]
-fn apply_on_response_script(
+async fn apply_on_response_script(
     route_ref: &str,
     script: &LoadedScript,
     parts: &mut hyper::http::response::Parts,
@@ -5196,17 +5233,13 @@ fn apply_on_response_script(
         utf8_headers: response_utf8_headers,
         binary_headers: response_binary_headers,
     } = script_headers_from_http(&parts.headers);
-    let mut response = ScriptResponse::new(
+    let response = ScriptResponse::new(
         parts.status.as_u16(),
         response_utf8_headers,
         body_bytes.to_vec(),
     );
-    run_on_response_script(
-        route_ref,
-        &script.path.display().to_string(),
-        script.source.as_ref(),
-        &mut response,
-    )?;
+    let response =
+        run_script_off_runtime(route_ref, script, response, run_on_response_script).await?;
 
     parts.status = StatusCode::from_u16(response.status).map_err(|err| {
         anyhow::anyhow!("apply transformed response status for route `{route_ref}`: {err}")
@@ -5225,7 +5258,7 @@ fn apply_on_response_script(
 }
 
 #[cfg(feature = "scripting")]
-fn apply_on_record_script(
+async fn apply_on_record_script(
     route_ref: &str,
     script: &LoadedScript,
     recording: &mut Recording,
@@ -5238,7 +5271,7 @@ fn apply_on_record_script(
         utf8_headers: response_utf8_headers,
         binary_headers: response_binary_headers,
     } = script_headers_from_recording_headers(&recording.response_headers);
-    let mut script_recording = ScriptRecording::new(
+    let script_recording = ScriptRecording::new(
         ScriptRequest::new(
             recording.request_method.clone(),
             recording.request_uri.clone(),
@@ -5251,12 +5284,8 @@ fn apply_on_record_script(
             recording.response_body.clone(),
         ),
     );
-    run_on_record_script(
-        route_ref,
-        &script.path.display().to_string(),
-        script.source.as_ref(),
-        &mut script_recording,
-    )?;
+    let script_recording =
+        run_script_off_runtime(route_ref, script, script_recording, run_on_record_script).await?;
 
     recording.request_method = script_recording.request.method;
     recording.request_uri = script_recording.request.url;
@@ -5275,7 +5304,7 @@ fn apply_on_record_script(
 }
 
 #[cfg(feature = "scripting")]
-fn apply_on_replay_script(
+async fn apply_on_replay_script(
     route_ref: &str,
     script: &LoadedScript,
     recording: &mut Recording,
@@ -5286,17 +5315,13 @@ fn apply_on_replay_script(
         utf8_headers: response_utf8_headers,
         binary_headers: response_binary_headers,
     } = script_headers_from_recording_headers(&recording.response_headers);
-    let mut response = ScriptResponse::new(
+    let response = ScriptResponse::new(
         recording.response_status,
         response_utf8_headers,
         recording.response_body.clone(),
     );
-    run_on_replay_script(
-        route_ref,
-        &script.path.display().to_string(),
-        script.source.as_ref(),
-        &mut response,
-    )?;
+    let response =
+        run_script_off_runtime(route_ref, script, response, run_on_replay_script).await?;
 
     recording.response_status = response.status;
     recording.response_headers =
@@ -5456,6 +5481,13 @@ fn strip_hop_by_hop_headers(headers: &mut hyper::HeaderMap) {
         headers.remove(header_name);
     }
 
+    // HTTP/2 allows `te: trailers` end to end (RFC 9113 section 8.2.2), and gRPC servers such as
+    // grpc-core reject requests without it.
+    let te_trailers = headers
+        .get(header::TE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.trim().eq_ignore_ascii_case("trailers"));
+
     const STANDARD: &[&str] = &[
         "connection",
         "keep-alive",
@@ -5470,6 +5502,9 @@ fn strip_hop_by_hop_headers(headers: &mut hyper::HeaderMap) {
         headers.remove(*header_name);
     }
     headers.remove("proxy-connection");
+    if te_trailers {
+        headers.insert(header::TE, HeaderValue::from_static("trailers"));
+    }
 }
 
 fn header_contains_token(headers: &hyper::HeaderMap, header_name: HeaderName, token: &str) -> bool {
@@ -7798,6 +7833,99 @@ ca_key = "{}"
         proxy.shutdown().await;
     }
 
+    #[tokio::test(flavor = "current_thread")]
+    async fn request_span_does_not_leak_into_concurrent_requests() {
+        use http_body_util::{BodyExt as _, Full};
+        use hyper::body::Bytes;
+        use hyper_util::{
+            client::legacy::{Client, connect::HttpConnector},
+            rt::{TokioExecutor, TokioIo},
+        };
+
+        crate::logging::install_test_global_subscriber();
+        let writer = SharedWriter::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(LevelFilter::INFO)
+            .json()
+            .with_writer(writer.clone())
+            .finish();
+        let _subscriber_guard = tracing::subscriber::set_default(subscriber);
+
+        let upstream = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("upstream should bind");
+        let upstream_addr = upstream.local_addr().expect("upstream addr");
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = upstream.accept().await else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    let service = hyper::service::service_fn(|req: hyper::Request<_>| async move {
+                        if req.uri().path() == "/slow" {
+                            tokio::time::sleep(Duration::from_millis(300)).await;
+                        }
+                        Ok::<_, std::convert::Infallible>(hyper::Response::new(Full::new(
+                            Bytes::from_static(b"ok"),
+                        )))
+                    });
+                    let _ = hyper_util::server::conn::auto::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), service)
+                        .await;
+                });
+            }
+        });
+
+        let config = Config::from_toml_str(&format!(
+            r#"
+[proxy]
+listen = "127.0.0.1:0"
+
+[[routes]]
+path_prefix = "/"
+upstream = "http://{upstream_addr}"
+"#
+        ))
+        .expect("config should parse");
+        let proxy = super::serve(&config).await.expect("proxy should start");
+        let client: Client<HttpConnector, Full<Bytes>> =
+            Client::builder(TokioExecutor::new()).build(HttpConnector::new());
+        let get = move |path: &'static str| {
+            let client = client.clone();
+            let uri: hyper::Uri = format!("http://{}{path}", proxy.listen_addr)
+                .parse()
+                .expect("uri should parse");
+            async move {
+                let res = client.get(uri).await.expect("request should succeed");
+                res.into_body().collect().await.expect("body should read");
+            }
+        };
+
+        let slow = tokio::spawn(get("/slow"));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        get("/fast").await;
+        slow.await.expect("slow request task should finish");
+        proxy.shutdown().await;
+
+        let output = writer.as_string();
+        let completed: Vec<Value> = output
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|log| {
+                log.pointer("/fields/message").and_then(Value::as_str)
+                    == Some("proxy request completed")
+            })
+            .collect();
+        assert_eq!(completed.len(), 2, "logs: {output}");
+        for log in completed {
+            let spans = log
+                .get("spans")
+                .and_then(Value::as_array)
+                .expect("log line should list spans");
+            assert_eq!(spans.len(), 1, "request log nested in foreign span: {log}");
+        }
+    }
+
     #[tokio::test]
     async fn serve_fails_when_tls_ca_material_is_partially_missing() {
         let temp_dir = tempfile::tempdir().expect("tempdir should be created");
@@ -8248,6 +8376,7 @@ request_url = "redacted"
 
     #[test]
     fn emit_proxy_request_log_includes_required_fields_and_no_headers() {
+        crate::logging::install_test_global_subscriber();
         let writer = SharedWriter::default();
         let subscriber = tracing_subscriber::fmt()
             .with_max_level(LevelFilter::INFO)
@@ -8374,6 +8503,7 @@ request_url = "redacted"
     }
 
     fn capture_debug_logs(f: impl FnOnce()) -> String {
+        crate::logging::install_test_global_subscriber();
         let writer = SharedWriter::default();
         let subscriber = tracing_subscriber::fmt()
             .with_max_level(LevelFilter::DEBUG)

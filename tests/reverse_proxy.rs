@@ -250,6 +250,11 @@ upstream = "http://{upstream_addr}"
         captured.headers.get(header::CONTENT_TYPE).unwrap(),
         &HeaderValue::from_static("application/grpc")
     );
+    assert_eq!(
+        captured.headers.get("te"),
+        Some(&HeaderValue::from_static("trailers")),
+        "gRPC servers such as grpc-core reject requests without `te: trailers`"
+    );
     assert_eq!(captured.body, grpc_payload);
 
     drop(sender);

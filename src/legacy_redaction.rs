@@ -12,6 +12,7 @@ pub(crate) fn scrub_recording_for_legacy_redaction(recording: &mut Recording) ->
 
     changed |= scrub_headers(&mut recording.request_headers);
     changed |= scrub_headers(&mut recording.response_headers);
+    changed |= scrub_headers(&mut recording.response_trailers);
 
     let (request_body, request_changed) =
         scrub_body(&recording.request_body, &recording.request_headers);
@@ -330,6 +331,7 @@ mod tests {
                 ("set-cookie".to_owned(), b"session=abc".to_vec()),
                 ("content-type".to_owned(), b"application/json".to_vec()),
             ],
+            response_trailers: vec![("x-api-key".to_owned(), b"secret".to_vec())],
             response_body: br#"{"access_token":"abc","message":"ok"}"#.to_vec(),
             created_at_unix_ms: 0,
         };
@@ -340,6 +342,7 @@ mod tests {
         assert_eq!(recording.request_headers[0].1, b"[REDACTED]".to_vec());
         assert_eq!(recording.request_headers[1].1, b"[REDACTED]".to_vec());
         assert_eq!(recording.request_headers[2].1, b"safe".to_vec());
+        assert_eq!(recording.response_trailers[0].1, b"[REDACTED]");
         assert_eq!(recording.response_headers[0].1, b"[REDACTED]".to_vec());
         assert_eq!(
             recording.response_headers[1].1,
@@ -391,6 +394,7 @@ mod tests {
                 "content-type".to_owned(),
                 b"application/x-www-form-urlencoded".to_vec(),
             )],
+            response_trailers: Vec::new(),
             response_body: b"client_secret=super+secret&message=ok".to_vec(),
             created_at_unix_ms: 0,
         };
@@ -417,6 +421,7 @@ mod tests {
             request_body: b"token=plain-text-value safe=ok password = hunter2".to_vec(),
             response_status: 200,
             response_headers: vec![],
+            response_trailers: Vec::new(),
             response_body: b"api_key=resp-secret;message=ok".to_vec(),
             created_at_unix_ms: 0,
         };
@@ -443,6 +448,7 @@ mod tests {
             request_body: b"plain text request body".to_vec(),
             response_status: 200,
             response_headers: vec![],
+            response_trailers: Vec::new(),
             response_body: b"plain text response without assignments".to_vec(),
             created_at_unix_ms: 0,
         };

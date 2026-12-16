@@ -96,6 +96,7 @@ Each recording file is an object with required fields:
 `request_body` and `response_body` are raw bytes serialized in the selected format.
 
 Optional fields:
+- `response_trailers` uses the same byte pairs as `response_headers`, including repeated names. Replay sends them after the body. Older recordings without this field have no trailers.
 - `response_chunks` (`array`): streaming replay metadata. Present when the source recording has stored response chunks.
   - `chunk_index` (`number`): zero-based chunk order.
   - `offset_ms` (`number`): elapsed milliseconds from stream start.
@@ -115,7 +116,7 @@ When `websocket_frames` is missing or empty, websocket replay has no transcript 
 - Export currently writes manifest `version: 2`.
 - Import accepts both `version: 1` and `version: 2`.
 - `version: 1` bundles do not include `response_chunks` or `websocket_frames`.
-- `version: 2` bundles may include optional `response_chunks` and `websocket_frames` per recording.
+- `version: 2` bundles may include optional `response_trailers`, `response_chunks`, and `websocket_frames` per recording.
 
 ## Deterministic Ordering And Filenames
 

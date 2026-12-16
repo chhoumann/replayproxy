@@ -42,7 +42,11 @@ Runtime mode resolution is:
 
 ## Install
 
-Prerequisite: stable Rust toolchain.
+Prebuilt Linux and macOS binaries (amd64 and arm64) with `SHA256SUMS` are attached to each
+[GitHub Release](https://github.com/chhoumann/replayproxy/releases). They are built with default
+features, so gRPC proto-aware matching and Lua scripting require a source build.
+
+Building from source requires Rust 1.95 or newer.
 
 ```bash
 # build
@@ -410,6 +414,9 @@ Operational notes:
 - Use `replayproxy session ... prune <name>` (single session) or `replayproxy session ... prune --all` (all sessions) to force retention pruning immediately for low-write or idle sessions and report deleted counts.
 
 ## Admin API and runtime operations
+
+`replayproxy serve` shuts down gracefully on Ctrl-C or `SIGTERM` (for example `docker stop` or a
+service manager), persisting in-flight WebSocket recordings before it exits.
 
 Enable admin listener in config:
 

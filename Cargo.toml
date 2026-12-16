@@ -1,16 +1,18 @@
 [package]
 name = "replayproxy"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
+rust-version = "1.95"
+description = "A proxy server for recording and replaying HTTP traffic"
+repository = "https://github.com/chhoumann/replayproxy"
+readme = "README.md"
+publish = false
 
 [features]
 default = ["watch"]
 grpc = ["dep:protox", "dep:prost-reflect"]
-metrics = []
 scripting = ["dep:mlua"]
-tls = []
 watch = ["dep:notify"]
-websocket = []
 
 [dependencies]
 anyhow = "1"

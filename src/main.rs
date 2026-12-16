@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::bail;
+use anyhow::{Context as _, bail};
 use clap::{Parser, Subcommand};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
@@ -580,7 +580,7 @@ async fn switch_session_via_admin(
     let response = client
         .request(request)
         .await
-        .map_err(|err| anyhow::anyhow!("request admin activation endpoint: {err}"))?;
+        .with_context(|| format!("request admin activation endpoint at {admin_addr}"))?;
     let status = response.status();
     let response_body = response
         .into_body()
@@ -619,7 +619,7 @@ async fn get_mode_via_admin(
     let response = client
         .request(request)
         .await
-        .map_err(|err| anyhow::anyhow!("request admin mode endpoint: {err}"))?;
+        .with_context(|| format!("request admin mode endpoint at {admin_addr}"))?;
     let status = response.status();
     let response_body = response
         .into_body()
@@ -667,7 +667,7 @@ async fn set_mode_via_admin(
     let response = client
         .request(request)
         .await
-        .map_err(|err| anyhow::anyhow!("request admin mode endpoint: {err}"))?;
+        .with_context(|| format!("request admin mode endpoint at {admin_addr}"))?;
     let status = response.status();
     let response_body = response
         .into_body()
@@ -1504,7 +1504,7 @@ async fn main() -> anyhow::Result<()> {
                 "{}",
                 startup_summary(&config, proxy.listen_addr, proxy.admin_listen_addr)
             );
-            tokio::signal::ctrl_c().await?;
+            shutdown_signal().await?;
             proxy.shutdown().await;
         }
         Command::Init {
@@ -1543,6 +1543,22 @@ async fn main() -> anyhow::Result<()> {
     }
 
     Ok(())
+}
+
+/// Waits for Ctrl-C, or SIGTERM from service managers and `docker stop`, so `serve` can drain
+/// in-flight recordings before exiting.
+async fn shutdown_signal() -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            result = tokio::signal::ctrl_c() => result,
+            _ = terminate.recv() => Ok(()),
+        }
+    }
+    #[cfg(not(unix))]
+    tokio::signal::ctrl_c().await
 }
 
 fn startup_summary(

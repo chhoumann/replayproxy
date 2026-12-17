@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{config::Config, matching, session};
 
-const SCHEMA_VERSION: i32 = 8;
+const SCHEMA_VERSION: i32 = 9;
 const SQLITE_MAX_BIND_PARAMS: usize = 999;
 const QUERY_SUBSET_CHUNK_SIZE: usize = SQLITE_MAX_BIND_PARAMS - 1;
 
@@ -177,7 +177,39 @@ pub struct Recording {
 pub struct ResponseChunk {
     pub chunk_index: u32,
     pub offset_ms: u64,
-    pub chunk_body: Vec<u8>,
+    /// Exclusive byte offset into Recording::response_body.
+    pub end: usize,
+}
+
+pub(crate) fn valid_chunk_boundaries(chunks: &[ResponseChunk], len: usize) -> bool {
+    chunks.is_empty()
+        || (chunks.last().is_some_and(|chunk| chunk.end == len)
+            && chunks.windows(2).all(|pair| pair[0].end <= pair[1].end))
+}
+
+#[derive(Debug)]
+pub(crate) struct FinalRecording {
+    pub recording: Recording,
+    pub query_norm: String,
+    pub chunks: Vec<ResponseChunk>,
+}
+
+impl FinalRecording {
+    pub fn new(
+        recording: Recording,
+        chunks: Vec<ResponseChunk>,
+        query_norm: Option<String>,
+    ) -> Self {
+        let query_norm = query_norm.map_or_else(
+            || normalized_query_from_request_uri(&recording.request_uri),
+            |norm| matching::normalize_stored_query_norm_to_fingerprint(&norm),
+        );
+        Self {
+            recording,
+            query_norm,
+            chunks,
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, Copy, PartialEq, Eq)]
@@ -327,38 +359,27 @@ impl Storage {
     }
 
     pub async fn insert_recording(&self, recording: Recording) -> anyhow::Result<i64> {
-        self.insert_recording_with_query_norm(recording, None).await
+        self.insert_recording_with_chunks(recording, Vec::new())
+            .await
     }
 
-    pub async fn insert_recording_with_query_norm(
+    pub async fn insert_recording_with_chunks(
         &self,
         recording: Recording,
-        request_query_norm: Option<String>,
+        chunks: Vec<ResponseChunk>,
     ) -> anyhow::Result<i64> {
+        self.insert_final(FinalRecording::new(recording, chunks, None))
+            .await
+    }
+
+    pub(crate) async fn insert_final(&self, recording: FinalRecording) -> anyhow::Result<i64> {
         let connections = self.connections.clone();
         let retention = self.retention;
         tokio::task::spawn_blocking(move || {
-            insert_recording_blocking(&connections, recording, request_query_norm, retention)
+            insert_recording_blocking(&connections, recording, retention)
         })
         .await
         .context("join insert_recording task")?
-    }
-
-    pub async fn insert_response_chunks(
-        &self,
-        recording_id: i64,
-        chunks: Vec<ResponseChunk>,
-    ) -> anyhow::Result<()> {
-        if chunks.is_empty() {
-            return Ok(());
-        }
-
-        let connections = self.connections.clone();
-        tokio::task::spawn_blocking(move || {
-            insert_response_chunks_blocking(&connections, recording_id, chunks)
-        })
-        .await
-        .context("join insert_response_chunks task")?
     }
 
     pub async fn insert_websocket_frames(
@@ -412,16 +433,26 @@ impl Storage {
         .context("join get_recordings_by_match_key task")?
     }
 
+    pub(crate) async fn get_recording_with_query_norm(
+        &self,
+        recording_id: i64,
+    ) -> anyhow::Result<Option<(Recording, String)>> {
+        let connections = self.connections.clone();
+        tokio::task::spawn_blocking(move || {
+            get_recording_by_id_from_conn(&*connections.get()?, recording_id)
+        })
+        .await
+        .context("join get_recording_by_id task")?
+    }
+
     pub async fn get_recording_by_id(
         &self,
         recording_id: i64,
     ) -> anyhow::Result<Option<Recording>> {
-        let connections = self.connections.clone();
-        tokio::task::spawn_blocking(move || {
-            get_recording_by_id_blocking(&connections, recording_id)
-        })
-        .await
-        .context("join get_recording_by_id task")?
+        Ok(self
+            .get_recording_with_query_norm(recording_id)
+            .await?
+            .map(|(recording, _)| recording))
     }
 
     pub async fn get_response_chunks(
@@ -725,13 +756,10 @@ fn migrate(conn: &mut Connection) -> anyhow::Result<()> {
                   recording_id INTEGER NOT NULL,
                   chunk_index INTEGER NOT NULL,
                   offset_ms INTEGER NOT NULL,
-                  chunk_body BLOB NOT NULL,
+                  end_offset INTEGER NOT NULL,
                   PRIMARY KEY (recording_id, chunk_index),
                   FOREIGN KEY (recording_id) REFERENCES recordings(id) ON DELETE CASCADE
                 );
-
-                CREATE INDEX IF NOT EXISTS recording_response_chunks_replay_idx
-                  ON recording_response_chunks(recording_id, chunk_index);
 
                 CREATE TABLE IF NOT EXISTS recording_websocket_frames (
                   recording_id INTEGER NOT NULL,
@@ -766,13 +794,13 @@ fn migrate(conn: &mut Connection) -> anyhow::Result<()> {
                   ON recording_query_param_index(recording_id);
                 "#,
             )
-            .context("create sqlite schema v8")?;
+            .context("create sqlite schema v9")?;
 
             conn.pragma_update(None, "user_version", SCHEMA_VERSION)
-                .context("set PRAGMA user_version=8")?;
+                .context("set PRAGMA user_version=9")?;
             Ok(())
         }
-        1..=7 => {
+        1..=8 => {
             if user_version == 1 {
                 migrate_v1_to_v2(conn)?;
             }
@@ -791,7 +819,10 @@ fn migrate(conn: &mut Connection) -> anyhow::Result<()> {
             if user_version <= 6 {
                 migrate_v6_to_v7(conn)?;
             }
-            migrate_v7_to_v8(conn)
+            if user_version <= 7 {
+                migrate_v7_to_v8(conn)?;
+            }
+            migrate_v8_to_v9(conn)
         }
         SCHEMA_VERSION => Ok(()),
         _ => anyhow::bail!(
@@ -934,6 +965,57 @@ fn migrate_v7_to_v8(conn: &mut Connection) -> anyhow::Result<()> {
     tx.pragma_update(None, "user_version", 8)
         .context("set PRAGMA user_version=8")?;
     tx.commit().context("commit sqlite schema v8")
+}
+
+fn migrate_v8_to_v9(conn: &mut Connection) -> anyhow::Result<()> {
+    conn.pragma_update(None, "secure_delete", true)?;
+    let tx = conn.transaction()?;
+    tx.execute_batch(
+        "ALTER TABLE recording_response_chunks RENAME TO legacy_chunks;
+         CREATE TABLE recording_response_chunks (
+            recording_id INTEGER NOT NULL REFERENCES recordings(id) ON DELETE CASCADE,
+            chunk_index INTEGER NOT NULL,
+            offset_ms INTEGER NOT NULL,
+            end_offset INTEGER NOT NULL,
+            PRIMARY KEY (recording_id, chunk_index)
+         );",
+    )?;
+    {
+        // Old chunks can contain pre-transform data. Keep timing only for an exact match.
+        let mut recordings = tx.prepare(
+            "SELECT id, response_body FROM recordings WHERE id IN (SELECT recording_id FROM legacy_chunks)"
+        )?;
+        let mut legacy = tx.prepare(
+            "SELECT chunk_index, offset_ms, chunk_body FROM legacy_chunks WHERE recording_id = ?1 ORDER BY chunk_index"
+        )?;
+        let mut rows = recordings.query([])?;
+        while let Some(row) = rows.next()? {
+            let id = row.get(0)?;
+            let body = row.get_ref(1)?.as_blob()?;
+            let mut chunks = Vec::new();
+            let mut end = 0;
+            let mut old = legacy.query([id])?;
+            while let Some(chunk) = old.next()? {
+                let bytes = chunk.get_ref(2)?.as_blob()?;
+                if !body[end..].starts_with(bytes) {
+                    chunks.clear();
+                    break;
+                }
+                end += bytes.len();
+                chunks.push(ResponseChunk {
+                    chunk_index: chunk.get(0)?,
+                    offset_ms: u64::try_from(chunk.get::<_, i64>(1)?)?,
+                    end,
+                });
+            }
+            if end == body.len() {
+                insert_response_chunks_blocking(&tx, id, chunks)?;
+            }
+        }
+    }
+    tx.execute_batch("DROP TABLE legacy_chunks;")?;
+    tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    tx.commit().context("commit sqlite schema v9")
 }
 
 fn invalid_session_name(err: session::SessionNameError) -> SessionManagerError {
@@ -1287,16 +1369,21 @@ fn insert_recording_query_param_index_rows(
 
 fn insert_recording_blocking(
     connections: &ConnectionPool,
-    recording: Recording,
-    request_query_norm: Option<String>,
+    finalized: FinalRecording,
     retention: StorageRetentionPolicy,
 ) -> anyhow::Result<i64> {
+    let FinalRecording {
+        recording,
+        query_norm: request_query_norm,
+        mut chunks,
+    } = finalized;
+    chunks.sort_unstable_by_key(|chunk| chunk.chunk_index);
+    anyhow::ensure!(
+        valid_chunk_boundaries(&chunks, recording.response_body.len()),
+        "invalid response chunk boundaries"
+    );
     let mut conn = connections.get()?;
-    let match_key = recording.match_key.clone();
-    let request_query_norm = request_query_norm
-        .unwrap_or_else(|| normalized_query_from_request_uri(&recording.request_uri));
-    let request_query_norm =
-        matching::normalize_stored_query_norm_to_fingerprint(&request_query_norm);
+    let match_key = &recording.match_key;
     let request_query_param_count =
         i64::try_from(matching::stored_query_norm_param_count(&request_query_norm))
             .context("request_query_param_count exceeds sqlite integer range")?;
@@ -1349,10 +1436,11 @@ fn insert_recording_blocking(
     insert_recording_query_param_index_rows(
         &tx,
         recording_id,
-        &match_key,
+        match_key,
         &request_query_norm,
         request_query_param_count,
     )?;
+    insert_response_chunks_blocking(&tx, recording_id, chunks)?;
     let _ = enforce_retention_policy(&tx, retention)?;
     tx.commit().context("commit recording insert transaction")?;
 
@@ -1425,41 +1513,38 @@ fn prune_retention_blocking(
 }
 
 fn insert_response_chunks_blocking(
-    connections: &ConnectionPool,
+    tx: &rusqlite::Transaction<'_>,
     recording_id: i64,
     chunks: Vec<ResponseChunk>,
 ) -> anyhow::Result<()> {
-    let mut conn = connections.get()?;
-    let tx = conn
-        .transaction()
-        .context("open response chunk transaction")?;
-    {
-        let mut stmt = tx
-            .prepare(
-                r#"
+    if chunks.is_empty() {
+        return Ok(());
+    }
+    let mut stmt = tx
+        .prepare(
+            r#"
                 INSERT INTO recording_response_chunks (
                   recording_id,
                   chunk_index,
                   offset_ms,
-                  chunk_body
+                  end_offset
                 ) VALUES (?1, ?2, ?3, ?4)
                 "#,
-            )
-            .context("prepare insert response chunk")?;
+        )
+        .context("prepare insert response chunk")?;
 
-        for chunk in chunks {
-            let offset_ms = i64::try_from(chunk.offset_ms)
-                .context("response chunk offset_ms exceeds sqlite integer range")?;
-            stmt.execute(params![
-                recording_id,
-                i64::from(chunk.chunk_index),
-                offset_ms,
-                chunk.chunk_body
-            ])
-            .context("insert recording response chunk")?;
-        }
+    for chunk in chunks {
+        let offset_ms = i64::try_from(chunk.offset_ms)
+            .context("response chunk offset_ms exceeds sqlite integer range")?;
+        stmt.execute(params![
+            recording_id,
+            i64::from(chunk.chunk_index),
+            offset_ms,
+            i64::try_from(chunk.end)?
+        ])
+        .context("insert recording response chunk")?;
     }
-    tx.commit().context("commit response chunk transaction")?;
+
     Ok(())
 }
 
@@ -1547,7 +1632,7 @@ fn get_response_chunks_blocking(
             SELECT
               chunk_index,
               offset_ms,
-              chunk_body
+              end_offset
             FROM recording_response_chunks
             WHERE recording_id = ?1
             ORDER BY chunk_index ASC
@@ -1570,16 +1655,13 @@ fn get_response_chunks_blocking(
         let offset_ms = row
             .get::<_, i64>(1)
             .context("deserialize response chunk offset_ms")?;
-        let chunk_body = row
-            .get::<_, Vec<u8>>(2)
-            .context("deserialize response chunk body")?;
-
         chunks.push(ResponseChunk {
             chunk_index: u32::try_from(chunk_index)
                 .context("response chunk index cannot be negative or exceed u32")?,
             offset_ms: u64::try_from(offset_ms)
                 .context("response chunk offset_ms cannot be negative")?,
-            chunk_body,
+            end: usize::try_from(row.get::<_, i64>(2)?)
+                .context("deserialize response chunk end")?,
         });
     }
 
@@ -1798,18 +1880,10 @@ fn get_recording_with_id_by_match_key_blocking(
     Ok(Some(deserialize_stored_recording_at(row, 0)?))
 }
 
-fn get_recording_by_id_blocking(
-    connections: &ConnectionPool,
-    recording_id: i64,
-) -> anyhow::Result<Option<Recording>> {
-    let conn = connections.get()?;
-    get_recording_by_id_from_conn(&conn, recording_id)
-}
-
 fn get_recording_by_id_from_conn(
     conn: &Connection,
     recording_id: i64,
-) -> anyhow::Result<Option<Recording>> {
+) -> anyhow::Result<Option<(Recording, String)>> {
     let mut stmt = conn
         .prepare(
             r#"
@@ -1823,7 +1897,8 @@ fn get_recording_by_id_from_conn(
               response_headers_json,
               response_trailers_json,
               response_body,
-              created_at_unix_ms
+              created_at_unix_ms,
+              request_query_norm
             FROM recordings
             WHERE id = ?1
             LIMIT 1
@@ -1839,7 +1914,7 @@ fn get_recording_by_id_from_conn(
         return Ok(None);
     };
 
-    Ok(Some(deserialize_recording_at(row, 0)?))
+    Ok(Some((deserialize_recording_at(row, 0)?, row.get(10)?)))
 }
 
 fn find_subset_match_from_rows(
@@ -2070,12 +2145,12 @@ fn get_latest_recording_with_id_by_match_key_and_query_subset_scan_with_stats_bl
     };
 
     Ok(SubsetScanLookupResultWithId {
-        recording: get_recording_by_id_from_conn(&conn, matched_recording_id)?.map(|recording| {
-            StoredRecording {
+        recording: get_recording_by_id_from_conn(&conn, matched_recording_id)?.map(
+            |(recording, _)| StoredRecording {
                 id: matched_recording_id,
                 recording,
-            }
-        }),
+            },
+        ),
         scanned_rows,
     })
 }
@@ -2556,29 +2631,27 @@ max_age_hours = 1
             response_status: 200,
             response_headers: Vec::new(),
             response_trailers: Vec::new(),
-            response_body: Vec::new(),
+            response_body: b"firstsecondthird".to_vec(),
             created_at_unix_ms: Recording::now_unix_ms().unwrap(),
         };
-        let recording_id = storage.insert_recording(recording).await.unwrap();
-
-        storage
-            .insert_response_chunks(
-                recording_id,
+        let recording_id = storage
+            .insert_recording_with_chunks(
+                recording,
                 vec![
                     ResponseChunk {
                         chunk_index: 2,
                         offset_ms: 40,
-                        chunk_body: b"third".to_vec(),
+                        end: 16,
                     },
                     ResponseChunk {
                         chunk_index: 0,
                         offset_ms: 5,
-                        chunk_body: b"first".to_vec(),
+                        end: 5,
                     },
                     ResponseChunk {
                         chunk_index: 1,
                         offset_ms: 15,
-                        chunk_body: b"second".to_vec(),
+                        end: 11,
                     },
                 ],
             )
@@ -2592,43 +2665,41 @@ max_age_hours = 1
                 ResponseChunk {
                     chunk_index: 0,
                     offset_ms: 5,
-                    chunk_body: b"first".to_vec(),
+                    end: 5,
                 },
                 ResponseChunk {
                     chunk_index: 1,
                     offset_ms: 15,
-                    chunk_body: b"second".to_vec(),
+                    end: 11,
                 },
                 ResponseChunk {
                     chunk_index: 2,
                     offset_ms: 40,
-                    chunk_body: b"third".to_vec(),
+                    end: 16,
                 },
             ]
         );
     }
 
     #[tokio::test]
-    async fn insert_response_chunks_requires_existing_recording() {
-        let temp_dir = tempfile::tempdir().unwrap();
-        let storage = Storage::open(temp_dir.path().join("recordings.db")).unwrap();
-
+    async fn invalid_chunk_insert_rolls_back_recording_and_trailers() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(dir.path().join("recordings.db")).unwrap();
+        let mut recording = test_recording("/stream?a=1", 1);
+        recording
+            .response_trailers
+            .push(("grpc-status".into(), b"0".to_vec()));
+        let chunk = ResponseChunk {
+            chunk_index: 0,
+            offset_ms: 0,
+            end: recording.response_body.len(),
+        };
         let err = storage
-            .insert_response_chunks(
-                42,
-                vec![ResponseChunk {
-                    chunk_index: 0,
-                    offset_ms: 0,
-                    chunk_body: b"missing-parent".to_vec(),
-                }],
-            )
+            .insert_recording_with_chunks(recording, vec![chunk.clone(), chunk])
             .await
             .unwrap_err();
-
-        assert!(
-            err.to_string().contains("insert recording response chunk"),
-            "err: {err}"
-        );
+        assert!(err.to_string().contains("insert recording response chunk"));
+        assert!(storage.list_recordings(0, 1).await.unwrap().is_empty());
     }
 
     #[tokio::test]
@@ -3021,23 +3092,22 @@ max_age_hours = 1
             response_status: 200,
             response_headers: Vec::new(),
             response_trailers: Vec::new(),
-            response_body: Vec::new(),
+            response_body: b"helloworld".to_vec(),
             created_at_unix_ms: Recording::now_unix_ms().unwrap(),
         };
-        let recording_id = storage.insert_recording(recording).await.unwrap();
-        storage
-            .insert_response_chunks(
-                recording_id,
+        let recording_id = storage
+            .insert_recording_with_chunks(
+                recording,
                 vec![
                     ResponseChunk {
                         chunk_index: 0,
                         offset_ms: 0,
-                        chunk_body: b"hello".to_vec(),
+                        end: 5,
                     },
                     ResponseChunk {
                         chunk_index: 1,
                         offset_ms: 10,
-                        chunk_body: b"world".to_vec(),
+                        end: 10,
                     },
                 ],
             )
@@ -3443,7 +3513,7 @@ max_age_hours = 1
         let storage = Storage::open(db_path).unwrap();
         let conn = rusqlite::Connection::open(storage.db_path()).unwrap();
         let user_version: i64 = conn.pragma_query_one(None, "user_version").unwrap();
-        assert_eq!(user_version, 8);
+        assert_eq!(user_version, 9);
 
         let query_norm: String = conn
             .query_row(
@@ -3506,7 +3576,7 @@ max_age_hours = 1
     }
 
     #[tokio::test]
-    async fn open_migrates_v2_schema_to_v8_streaming_and_websocket_tables() {
+    async fn open_migrates_v2_schema_to_v9_streaming_and_websocket_tables() {
         let temp_dir = tempfile::tempdir().unwrap();
         let db_path = temp_dir.path().join("recordings.db");
         let conn = rusqlite::Connection::open(&db_path).unwrap();
@@ -3539,7 +3609,7 @@ max_age_hours = 1
         let storage = Storage::open(db_path).unwrap();
         let conn = rusqlite::Connection::open(storage.db_path()).unwrap();
         let user_version: i64 = conn.pragma_query_one(None, "user_version").unwrap();
-        assert_eq!(user_version, 8);
+        assert_eq!(user_version, 9);
 
         let chunk_table_exists: i64 = conn
             .query_row(
@@ -3570,7 +3640,7 @@ max_age_hours = 1
     }
 
     #[tokio::test]
-    async fn open_migrates_v3_schema_to_v8_websocket_frame_table() {
+    async fn open_migrates_v3_schema_to_v9_websocket_frame_table() {
         let temp_dir = tempfile::tempdir().unwrap();
         let db_path = temp_dir.path().join("recordings.db");
         let conn = rusqlite::Connection::open(&db_path).unwrap();
@@ -3615,7 +3685,7 @@ max_age_hours = 1
         let storage = Storage::open(db_path).unwrap();
         let conn = rusqlite::Connection::open(storage.db_path()).unwrap();
         let user_version: i64 = conn.pragma_query_one(None, "user_version").unwrap();
-        assert_eq!(user_version, 8);
+        assert_eq!(user_version, 9);
 
         let websocket_frame_table_exists: i64 = conn
             .query_row(
@@ -3628,7 +3698,7 @@ max_age_hours = 1
     }
 
     #[tokio::test]
-    async fn open_migrates_v4_schema_to_v8_query_norm_fingerprints() {
+    async fn open_migrates_v4_schema_to_v9_query_norm_fingerprints() {
         let temp_dir = tempfile::tempdir().unwrap();
         let db_path = temp_dir.path().join("recordings.db");
         let conn = rusqlite::Connection::open(&db_path).unwrap();
@@ -3718,7 +3788,7 @@ max_age_hours = 1
         let storage = Storage::open(db_path).unwrap();
         let conn = rusqlite::Connection::open(storage.db_path()).unwrap();
         let user_version: i64 = conn.pragma_query_one(None, "user_version").unwrap();
-        assert_eq!(user_version, 8);
+        assert_eq!(user_version, 9);
 
         let query_norm: String = conn
             .query_row(
@@ -3743,7 +3813,7 @@ max_age_hours = 1
     }
 
     #[tokio::test]
-    async fn open_migrates_v5_schema_to_v8_query_param_counts() {
+    async fn open_migrates_v5_schema_to_v9_query_param_counts() {
         let temp_dir = tempfile::tempdir().unwrap();
         let db_path = temp_dir.path().join("recordings.db");
         let conn = rusqlite::Connection::open(&db_path).unwrap();
@@ -3864,7 +3934,7 @@ max_age_hours = 1
         let storage = Storage::open(db_path).unwrap();
         let conn = rusqlite::Connection::open(storage.db_path()).unwrap();
         let user_version: i64 = conn.pragma_query_one(None, "user_version").unwrap();
-        assert_eq!(user_version, 8);
+        assert_eq!(user_version, 9);
 
         let fingerprint_count: i64 = conn
             .query_row(
@@ -3904,7 +3974,7 @@ max_age_hours = 1
     }
 
     #[tokio::test]
-    async fn open_migrates_v6_schema_to_v8_query_param_index() {
+    async fn open_migrates_v6_schema_to_v9_query_param_index() {
         let temp_dir = tempfile::tempdir().unwrap();
         let db_path = temp_dir.path().join("recordings.db");
         let conn = rusqlite::Connection::open(&db_path).unwrap();
@@ -4000,7 +4070,7 @@ max_age_hours = 1
         let storage = Storage::open(db_path).unwrap();
         let conn = rusqlite::Connection::open(storage.db_path()).unwrap();
         let user_version: i64 = conn.pragma_query_one(None, "user_version").unwrap();
-        assert_eq!(user_version, 8);
+        assert_eq!(user_version, 9);
 
         let index_rows: i64 = conn
             .query_row(
@@ -4013,7 +4083,71 @@ max_age_hours = 1
     }
 
     #[tokio::test]
-    async fn open_migrates_v7_to_v8_without_losing_recordings() {
+    async fn migrate_v8_preserves_only_chunks_matching_the_canonical_body() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("recordings.db");
+        let storage = Storage::open(db_path.clone()).unwrap();
+        for uri in ["abcd", "safe", "longer"] {
+            storage
+                .insert_recording(test_recording(uri, 1))
+                .await
+                .unwrap();
+        }
+        drop(storage);
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE recording_response_chunks;
+             CREATE TABLE recording_response_chunks (
+                recording_id INTEGER, chunk_index INTEGER, offset_ms INTEGER, chunk_body BLOB,
+                PRIMARY KEY (recording_id, chunk_index)
+             );
+             INSERT INTO recording_response_chunks VALUES
+                (1, 1, 42, X'6364'), (1, 0, 0, X'6162'),
+                (2, 0, 0, X'6c65616b'), (3, 0, 0, X'6c6f');
+             PRAGMA user_version = 8;",
+        )
+        .unwrap();
+        drop(conn);
+        let storage = Storage::open(db_path.clone()).unwrap();
+        assert_eq!(
+            storage.get_response_chunks(1).await.unwrap(),
+            vec![
+                ResponseChunk {
+                    chunk_index: 0,
+                    offset_ms: 0,
+                    end: 2
+                },
+                ResponseChunk {
+                    chunk_index: 1,
+                    offset_ms: 42,
+                    end: 4
+                },
+            ]
+        );
+        assert_eq!(
+            storage
+                .get_recording_by_id(2)
+                .await
+                .unwrap()
+                .unwrap()
+                .response_body,
+            b"safe"
+        );
+        assert!(storage.get_response_chunks(2).await.unwrap().is_empty());
+        assert!(storage.get_response_chunks(3).await.unwrap().is_empty());
+        let conn = rusqlite::Connection::open(db_path).unwrap();
+        let columns: String = conn
+            .query_row(
+                "SELECT group_concat(name) FROM pragma_table_info('recording_response_chunks')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(columns, "recording_id,chunk_index,offset_ms,end_offset");
+    }
+
+    #[tokio::test]
+    async fn open_migrates_v7_to_v9_without_losing_recordings() {
         let temp_dir = tempfile::tempdir().unwrap();
         let db_path = temp_dir.path().join("recordings.db");
         let conn = rusqlite::Connection::open(&db_path).unwrap();
@@ -4038,6 +4172,9 @@ max_age_hours = 1
                     id, match_key, request_method, request_uri, request_headers_json,
                     request_body, response_status, response_headers_json, response_body, created_at_unix_ms
                 ) VALUES (42, 'legacy', 'POST', '/predict', '[]', X'01', 200, '[["x-bin",[255]]]', X'00FF', 123);
+                CREATE TABLE recording_response_chunks (
+                    recording_id INTEGER, chunk_index INTEGER, offset_ms INTEGER, chunk_body BLOB
+                );
                 PRAGMA user_version = 7;
             "#,
         ).unwrap();
@@ -4047,8 +4184,8 @@ max_age_hours = 1
         let conn = rusqlite::Connection::open(&db_path).unwrap();
         let version: i64 = conn.pragma_query_one(None, "user_version").unwrap();
         assert_eq!(
-            version, 8,
-            "existing v7 databases must upgrade to schema v8"
+            version, 9,
+            "existing v7 databases must upgrade to schema v9"
         );
         let recording = storage.get_recording_by_id(42).await.unwrap().unwrap();
         assert!(recording.response_trailers.is_empty());

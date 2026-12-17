@@ -1,3 +1,6 @@
+mod recording;
+
+use recording::{Capture, RecordingDraft, RecordingTeeBody};
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, VecDeque},
@@ -18,6 +21,7 @@ use std::{
     task::{Context, Poll},
     time::{Duration, Instant},
 };
+use tokio_util::task::TaskTracker;
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use http_body_util::{BodyExt as _, Full, combinators::BoxBody};
@@ -71,9 +75,9 @@ use crate::{
     session_export::{self, SessionExportError, SessionExportFormat, SessionExportRequest},
     session_import::{self, SessionImportError, SessionImportRequest},
     storage::{
-        Recording, RecordingSearch, RecordingSummary, ResponseChunk, SessionManager,
-        SessionManagerError, Storage, StoredRecording, WebSocketFrame, WebSocketFrameDirection,
-        WebSocketMessageType,
+        FinalRecording, Recording, RecordingSearch, RecordingSummary, ResponseChunk,
+        SessionManager, SessionManagerError, Storage, StoredRecording, WebSocketFrame,
+        WebSocketFrameDirection, WebSocketMessageType,
     },
 };
 
@@ -173,7 +177,9 @@ pub async fn serve(config: &Config) -> anyhow::Result<ProxyHandle> {
         ),
         None => None,
     };
-    let runtime_config = Arc::new(RwLock::new(ProxyRuntimeConfig::from_config(config)?));
+    let runtime_config = Arc::new(RwLock::new(Arc::new(ProxyRuntimeConfig::from_config(
+        config,
+    )?)));
     let session_runtime = Arc::new(RwLock::new(ActiveSessionRuntime::from_config(config)?));
     let initial_recordings_total = active_session_recordings_total(&session_runtime).await;
     let runtime_status = Arc::new(RuntimeStatus::new(
@@ -204,7 +210,6 @@ pub async fn serve(config: &Config) -> anyhow::Result<ProxyHandle> {
     let client = build_http_client()?;
     let h2_upstream_client = build_http2_only_client()?;
     let mitm_tls = build_mitm_tls_state(config)?;
-    let runtime_mode_override = Arc::new(RwLock::new(None));
     let record_rate_limiters = Arc::new(RecordRateLimiterRegistry::default());
     let request_url_log_mode = resolve_request_url_log_mode(config);
 
@@ -214,7 +219,6 @@ pub async fn serve(config: &Config) -> anyhow::Result<ProxyHandle> {
         h2_upstream_client,
         Arc::clone(&runtime_status),
         Arc::clone(&session_runtime),
-        Arc::clone(&runtime_mode_override),
         request_url_log_mode,
         mitm_tls,
         Arc::clone(&record_rate_limiters),
@@ -279,6 +283,8 @@ pub async fn serve(config: &Config) -> anyhow::Result<ProxyHandle> {
         // A relay holds its receiver through the final SQLite write, even on peer close.
         state.websocket_shutdown.send_replace(true);
         state.websocket_shutdown.closed().await;
+        state.commits.close();
+        state.commits.wait().await;
     });
 
     let (admin_shutdown_tx, admin_join) = if let Some(admin_listener) = admin_listener {
@@ -291,8 +297,6 @@ pub async fn serve(config: &Config) -> anyhow::Result<ProxyHandle> {
             metrics_enabled,
             config_reloader,
             admin_api_token: config.proxy.admin_api_token.clone(),
-            config_default_mode: config.proxy.mode.unwrap_or(RouteMode::PassthroughCache),
-            runtime_mode_override: Arc::clone(&runtime_mode_override),
         });
         let admin_join = tokio::spawn(async move {
             loop {
@@ -665,9 +669,12 @@ struct GrpcProtoAwareMatchInput {
     body_json_paths: Vec<String>,
 }
 
+type SharedRuntime = Arc<RwLock<Arc<ProxyRuntimeConfig>>>;
+
 #[derive(Debug, Clone)]
 struct ProxyRuntimeConfig {
-    routes: Vec<ProxyRoute>,
+    mode_override: Option<RouteMode>,
+    routes: Vec<Arc<ProxyRoute>>,
     default_mode: RouteMode,
     max_body_bytes: usize,
 }
@@ -858,14 +865,14 @@ fn queued_requests_from_available_tokens(available_tokens: f64) -> usize {
     (-available_tokens).ceil() as usize
 }
 
-fn route_cache_miss_policy_for_mode(mode: RouteMode) -> CacheMissPolicy {
-    match mode {
-        RouteMode::Replay => CacheMissPolicy::Error,
-        RouteMode::Record | RouteMode::PassthroughCache => CacheMissPolicy::Forward,
-    }
-}
-
 impl ProxyRuntimeConfig {
+    fn override_mode(&mut self, mode: RouteMode) {
+        self.mode_override = Some(mode);
+        for route in &mut self.routes {
+            Arc::make_mut(route).mode = mode;
+        }
+    }
+
     fn from_config(config: &Config) -> anyhow::Result<Self> {
         let default_mode = config.proxy.mode.unwrap_or(RouteMode::PassthroughCache);
         let mut parsed_routes = Vec::with_capacity(config.routes.len());
@@ -887,17 +894,14 @@ impl ProxyRuntimeConfig {
                 };
 
             let mode = route.mode.unwrap_or(default_mode);
-            let cache_miss = route
-                .cache_miss
-                .unwrap_or(route_cache_miss_policy_for_mode(mode));
-            parsed_routes.push(ProxyRoute {
+            parsed_routes.push(Arc::new(ProxyRoute {
                 route_ref: route_ref.clone(),
                 path_prefix: route.path_prefix.clone(),
                 path_exact: route.path_exact.clone(),
                 path_regex,
                 upstream,
                 mode,
-                cache_miss,
+                cache_miss: route.cache_miss.unwrap_or(CacheMissPolicy::Error),
                 body_oversize: route.body_oversize.unwrap_or(BodyOversizePolicy::Error),
                 match_config: route.match_.clone(),
                 streaming: route.streaming.clone(),
@@ -917,10 +921,11 @@ impl ProxyRuntimeConfig {
                     route.transform.as_ref(),
                     config.source_path(),
                 )?,
-            });
+            }));
         }
 
         Ok(Self {
+            mode_override: None,
             routes: parsed_routes,
             default_mode,
             max_body_bytes: config.proxy.max_body_bytes,
@@ -1263,20 +1268,18 @@ struct RuntimeStatus {
 #[derive(Debug)]
 struct AdminState {
     status: Arc<RuntimeStatus>,
-    runtime_config: Arc<RwLock<ProxyRuntimeConfig>>,
+    runtime_config: SharedRuntime,
     session_manager: Option<SessionManager>,
     session_runtime: Arc<RwLock<ActiveSessionRuntime>>,
     metrics_enabled: bool,
     config_reloader: Option<Arc<ConfigReloader>>,
     admin_api_token: Option<String>,
-    config_default_mode: RouteMode,
-    runtime_mode_override: Arc<RwLock<Option<RouteMode>>>,
 }
 
 #[derive(Debug)]
 struct ConfigReloader {
     source_path: PathBuf,
-    runtime_config: Arc<RwLock<ProxyRuntimeConfig>>,
+    runtime_config: SharedRuntime,
     status: Arc<RuntimeStatus>,
     admin_api_token: Option<String>,
     reload_lock: AsyncMutex<()>,
@@ -1853,7 +1856,7 @@ fn summarize_route_diff(
 
 fn find_unmatched_matching_route_index(
     route: &ProxyRoute,
-    routes: &[ProxyRoute],
+    routes: &[Arc<ProxyRoute>],
     matched: &[bool],
 ) -> Option<usize> {
     routes
@@ -1967,19 +1970,22 @@ impl ConfigReloader {
                 "config reload detected `proxy.admin_api_token` change; restart required to apply admin API auth updates"
             );
         }
-        let next_runtime = ProxyRuntimeConfig::from_config(&config)?;
+        let mut next_runtime = ProxyRuntimeConfig::from_config(&config)?;
 
         let (route_diff, routes_before, max_body_bytes_before, routes_after, max_body_bytes_after) = {
             let mut runtime_config = self
                 .runtime_config
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(mode) = runtime_config.mode_override {
+                next_runtime.override_mode(mode);
+            }
             let route_diff = summarize_route_diff(&runtime_config, &next_runtime);
             let routes_before = runtime_config.routes.len();
             let max_body_bytes_before = runtime_config.max_body_bytes;
             let routes_after = next_runtime.routes.len();
             let max_body_bytes_after = next_runtime.max_body_bytes;
-            *runtime_config = next_runtime;
+            *runtime_config = Arc::new(next_runtime);
             (
                 route_diff,
                 routes_before,
@@ -2200,13 +2206,13 @@ fn absolute_watch_path(path: &std::path::Path) -> PathBuf {
 
 #[derive(Debug)]
 struct ProxyState {
+    commits: TaskTracker,
     websocket_shutdown: watch::Sender<bool>,
-    runtime_config: Arc<RwLock<ProxyRuntimeConfig>>,
+    runtime_config: SharedRuntime,
     client: HttpClient,
     h2_upstream_client: HttpClient,
     session_runtime: Arc<RwLock<ActiveSessionRuntime>>,
     status: Arc<RuntimeStatus>,
-    runtime_mode_override: Arc<RwLock<Option<RouteMode>>>,
     request_url_log_mode: RequestUrlLogMode,
     mitm_tls: Option<Arc<MitmTlsState>>,
     record_rate_limiters: Arc<RecordRateLimiterRegistry>,
@@ -2220,24 +2226,23 @@ struct MitmTlsState {
 impl ProxyState {
     #[allow(clippy::too_many_arguments)]
     fn new(
-        runtime_config: Arc<RwLock<ProxyRuntimeConfig>>,
+        runtime_config: SharedRuntime,
         client: HttpClient,
         h2_upstream_client: HttpClient,
         status: Arc<RuntimeStatus>,
         session_runtime: Arc<RwLock<ActiveSessionRuntime>>,
-        runtime_mode_override: Arc<RwLock<Option<RouteMode>>>,
         request_url_log_mode: RequestUrlLogMode,
         mitm_tls: Option<Arc<MitmTlsState>>,
         record_rate_limiters: Arc<RecordRateLimiterRegistry>,
     ) -> Self {
         Self {
+            commits: TaskTracker::new(),
             websocket_shutdown: watch::Sender::new(false),
             runtime_config,
             client,
             h2_upstream_client,
             session_runtime,
             status,
-            runtime_mode_override,
             request_url_log_mode,
             mitm_tls,
             record_rate_limiters,
@@ -2248,20 +2253,9 @@ impl ProxyState {
         let runtime_config = self
             .runtime_config
             .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut request_config = request_runtime_config_for_path(&runtime_config, path);
-        let runtime_mode_override = *self
-            .runtime_mode_override
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(mode) = runtime_mode_override {
-            request_config.mode = mode;
-            if let Some(route) = request_config.route.as_mut() {
-                route.mode = mode;
-                route.cache_miss = route_cache_miss_policy_for_mode(mode);
-            }
-        }
-        request_config
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        request_runtime_config_for_path(&runtime_config, path)
     }
 
     fn active_session_snapshot(&self) -> ActiveSessionRuntime {
@@ -2274,7 +2268,7 @@ impl ProxyState {
 
 #[derive(Debug, Clone)]
 struct RequestRuntimeConfig {
-    route: Option<ProxyRoute>,
+    route: Option<Arc<ProxyRoute>>,
     mode: RouteMode,
     max_body_bytes: usize,
 }
@@ -2287,6 +2281,7 @@ fn request_runtime_config_for_path(
     let mode = route
         .as_ref()
         .map(|route| route.mode)
+        .or(runtime_config.mode_override)
         .unwrap_or(runtime_config.default_mode);
     RequestRuntimeConfig {
         route,
@@ -2307,7 +2302,7 @@ fn unmatched_fallback_route(mode: RouteMode) -> ProxyRoute {
         path_regex: None,
         upstream: None,
         mode,
-        cache_miss: route_cache_miss_policy_for_mode(mode),
+        cache_miss: CacheMissPolicy::Error,
         body_oversize: BodyOversizePolicy::Error,
         match_config: None,
         streaming: None,
@@ -2349,7 +2344,7 @@ impl ProxyRoute {
     }
 }
 
-fn select_route<'a>(routes: &'a [ProxyRoute], path: &str) -> Option<&'a ProxyRoute> {
+fn select_route<'a>(routes: &'a [Arc<ProxyRoute>], path: &str) -> Option<&'a Arc<ProxyRoute>> {
     routes
         .iter()
         .enumerate()
@@ -2452,7 +2447,7 @@ async fn read_response_body_with_chunks_with_limit(
         chunks.push(ResponseChunk {
             chunk_index,
             offset_ms,
-            chunk_body: data.to_vec(),
+            end: buffered_len,
         });
         buffered.push(data);
         if buffered_len > max_body_bytes {
@@ -2522,6 +2517,8 @@ impl hyper::body::Body for PrefixedIncomingBody {
 }
 
 struct ReplayChunkBody {
+    body: Bytes,
+    start: usize,
     chunks: VecDeque<ResponseChunk>,
     preserve_timing: bool,
     started_at: TokioInstant,
@@ -2530,8 +2527,10 @@ struct ReplayChunkBody {
 }
 
 impl ReplayChunkBody {
-    fn new(chunks: Vec<ResponseChunk>, preserve_timing: bool) -> Self {
+    fn new(body: Bytes, chunks: Vec<ResponseChunk>, preserve_timing: bool) -> Self {
         Self {
+            body,
+            start: 0,
             chunks: chunks.into(),
             preserve_timing,
             started_at: TokioInstant::now(),
@@ -2581,7 +2580,9 @@ impl hyper::body::Body for ReplayChunkBody {
             .pending_chunk
             .take()
             .expect("pending chunk must exist after readiness checks");
-        Poll::Ready(Some(Ok(Frame::data(Bytes::from(chunk.chunk_body)))))
+        let data = this.body.slice(this.start..chunk.end);
+        this.start = chunk.end;
+        Poll::Ready(Some(Ok(Frame::data(data))))
     }
 }
 
@@ -2617,10 +2618,6 @@ fn boxed_incoming(body: Incoming) -> ProxyBody {
 
 fn boxed_prefetched_incoming(prefetched: Vec<Bytes>, body: Incoming) -> ProxyBody {
     PrefixedIncomingBody::new(prefetched, body).boxed()
-}
-
-fn boxed_replay_chunks(chunks: Vec<ResponseChunk>, preserve_timing: bool) -> ProxyBody {
-    ReplayChunkBody::new(chunks, preserve_timing).boxed()
 }
 
 fn route_match_config_with_body_json(
@@ -2878,7 +2875,7 @@ async fn handle_proxy_request(
         Some(route) => route,
         None => {
             if unmatched_mode_applies(req.method(), req.uri()) {
-                unmatched_fallback_route(request_runtime_config.mode)
+                Arc::new(unmatched_fallback_route(request_runtime_config.mode))
             } else {
                 respond!(
                     None,
@@ -3203,7 +3200,7 @@ async fn handle_proxy_request(
                         }
                     };
 
-                    let mut recording = Recording {
+                    let recording = Recording {
                         match_key: pending_websocket_recording.match_key,
                         request_method: pending_websocket_recording.request_method,
                         request_uri: pending_websocket_recording.request_uri,
@@ -3215,28 +3212,11 @@ async fn handle_proxy_request(
                         response_body: Vec::new(),
                         created_at_unix_ms,
                     };
-                    let request_query_norm =
-                        normalized_query_from_request_uri(recording.request_uri.as_str());
-                    recording.request_uri = redact_recording_request_uri(
-                        recording.request_uri.as_str(),
-                        route.redact.as_ref(),
-                    );
-                    recording.request_headers =
-                        redact_recording_headers(recording.request_headers, route.redact.as_ref());
-                    recording.response_headers =
-                        redact_recording_headers(recording.response_headers, route.redact.as_ref());
-                    recording.request_body = redact_recording_body_json(
-                        recording.request_body.as_slice(),
-                        route.redact.as_ref(),
-                    );
-                    recording.response_body = redact_recording_body_json(
-                        recording.response_body.as_slice(),
-                        route.redact.as_ref(),
-                    );
-
+                    let finalized = FinalRecording::new(recording, Vec::new(), None)
+                        .redact(route.redact.as_ref());
                     match pending_websocket_recording
                         .storage
-                        .insert_recording_with_query_norm(recording, Some(request_query_norm))
+                        .insert_final(finalized)
                         .await
                     {
                         Ok(recording_id) => {
@@ -3728,11 +3708,45 @@ async fn handle_proxy_request(
         }
     }
 
-    let record_request_headers = should_record.then(|| header_map_to_vec(&parts.headers));
-    let record_request_uri = should_record.then(|| request_uri_for_recording(&parts.uri));
-    let record_request_method = should_record.then(|| parts.method.to_string());
-    let record_match_key = should_record.then(|| match_key.unwrap_or_default());
-    let record_request_body = should_record.then(|| body_bytes.to_vec());
+    #[cfg(not(feature = "scripting"))]
+    if should_record && route.transform.on_record.is_some() {
+        respond!(
+            None,
+            proxy_simple_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "on_record script configured but this replayproxy build does not include scripting support"
+            )
+        );
+    }
+
+    let capture = active_storage.filter(|_| should_record).map(|storage| {
+        let request_headers = header_map_to_vec(&parts.headers);
+        let request_uri = request_uri_for_recording(&parts.uri);
+        let request_method = parts.method.to_string();
+        let request_body = body_bytes.to_vec();
+        let route = Arc::clone(&route);
+        let status = Arc::clone(&state.status);
+        move |parts: &hyper::http::response::Parts| Capture {
+            storage,
+            route,
+            status,
+            draft: RecordingDraft {
+                recording: Recording {
+                    match_key: match_key.expect("recording requires a match key"),
+                    request_method,
+                    request_uri,
+                    request_headers,
+                    request_body,
+                    response_status: parts.status.as_u16(),
+                    response_headers: header_map_to_vec(&parts.headers),
+                    response_trailers: Vec::new(),
+                    response_body: Vec::new(),
+                    created_at_unix_ms: 0,
+                },
+                chunks: Vec::new(),
+            },
+        }
+    });
 
     if let Err(err) = maybe_wait_for_record_rate_limit(state.as_ref(), &route, &upstream_uri).await
     {
@@ -3770,12 +3784,6 @@ async fn handle_proxy_request(
     let (mut parts, body) = upstream_res.into_parts();
     strip_hop_by_hop_headers(&mut parts.headers);
     let has_on_response_transform = route.transform.on_response.is_some();
-    let should_buffer_response = should_record || has_on_response_transform;
-    let skip_oversize_response_transform = has_on_response_transform
-        && route.transform.oversize_behavior == TransformOversizeBehavior::Skip;
-    let allow_response_oversize_bypass_cache = route.body_oversize
-        == BodyOversizePolicy::BypassCache
-        && (!has_on_response_transform || skip_oversize_response_transform);
 
     #[cfg(not(feature = "scripting"))]
     if route.transform.on_response.is_some() {
@@ -3792,13 +3800,19 @@ async fn handle_proxy_request(
         );
     }
 
-    if !should_buffer_response {
-        respond!(
-            Some(upstream_latency),
-            Response::from_parts(parts, boxed_incoming(body))
-        );
+    if !has_on_response_transform {
+        let body = match capture {
+            Some(capture) => {
+                RecordingTeeBody::wrap(body, capture(&parts), max_body_bytes, &state.commits)
+            }
+            None => boxed_incoming(body),
+        };
+        respond!(Some(upstream_latency), Response::from_parts(parts, body));
     }
 
+    let allow_response_oversize_bypass_cache = route.body_oversize
+        == BodyOversizePolicy::BypassCache
+        && route.transform.oversize_behavior == TransformOversizeBehavior::Skip;
     let response_known_oversize = parse_content_length(&parts.headers)
         .map(|len| len > bytes_limit_u64(max_body_bytes))
         .unwrap_or(false);
@@ -3813,7 +3827,7 @@ async fn handle_proxy_request(
                 Response::from_parts(parts, boxed_incoming(body))
             );
         }
-        if has_on_response_transform && route.body_oversize == BodyOversizePolicy::BypassCache {
+        if route.body_oversize == BodyOversizePolicy::BypassCache {
             tracing::debug!(
                 route = %route.route_ref,
                 limit_bytes = max_body_bytes,
@@ -3850,7 +3864,7 @@ async fn handle_proxy_request(
                     Response::from_parts(parts, boxed_prefetched_incoming(prefetched, remaining))
                 );
             }
-            if has_on_response_transform && route.body_oversize == BodyOversizePolicy::BypassCache {
+            if route.body_oversize == BodyOversizePolicy::BypassCache {
                 tracing::debug!(
                     route = %route.route_ref,
                     limit_bytes,
@@ -3881,135 +3895,36 @@ async fn handle_proxy_request(
     };
 
     #[cfg(feature = "scripting")]
-    let mut body_bytes = body_bytes;
-
-    #[cfg(feature = "scripting")]
-    if let Some(script) = route.transform.on_response.as_ref()
-        && let Err(err) =
-            apply_on_response_script(&route.route_ref, script, &mut parts, &mut body_bytes).await
-    {
-        tracing::debug!("failed to run on_response script: {err}");
-        respond!(
-            Some(upstream_latency),
-            proxy_simple_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "on_response script failed"
-            )
-        );
-    }
-
-    let record_response_status = should_record.then(|| parts.status.as_u16());
-    let record_response_headers = should_record.then(|| header_map_to_vec(&parts.headers));
-
-    if let (
-        true,
-        Some(storage),
-        Some(match_key),
-        Some(request_method),
-        Some(request_uri),
-        Some(request_headers),
-        Some(request_body),
-        Some(response_status),
-        Some(response_headers),
-    ) = (
-        should_record,
-        active_storage.as_ref(),
-        record_match_key,
-        record_request_method,
-        record_request_uri,
-        record_request_headers,
-        record_request_body,
-        record_response_status,
-        record_response_headers,
-    ) {
-        let created_at_unix_ms = match Recording::now_unix_ms() {
-            Ok(ts) => ts,
-            Err(err) => {
-                tracing::debug!("failed to compute recording timestamp: {err}");
-                respond!(
-                    Some(upstream_latency),
-                    proxy_simple_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "failed to persist recording",
-                    )
-                );
-            }
-        };
-
-        let mut recording = Recording {
-            match_key,
-            request_method,
-            request_uri,
-            request_headers,
-            request_body,
-            response_status,
-            response_headers,
-            response_trailers: header_map_to_vec(&trailers),
-            response_body: body_bytes.to_vec(),
-            created_at_unix_ms,
-        };
-
-        #[cfg(not(feature = "scripting"))]
-        if route.transform.on_record.is_some() {
-            tracing::debug!(
-                route = %route.route_ref,
-                "on_record script is configured but scripting support is disabled"
-            );
+    let (body_bytes, response_chunks) = {
+        let mut transformed = body_bytes.clone();
+        if let Some(script) = route.transform.on_response.as_ref()
+            && let Err(err) =
+                apply_on_response_script(&route.route_ref, script, &mut parts, &mut transformed)
+                    .await
+        {
+            tracing::debug!("failed to run on_response script: {err}");
             respond!(
                 Some(upstream_latency),
                 proxy_simple_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    "on_record script configured but this replayproxy build does not include scripting support",
+                    "on_response script failed"
                 )
             );
         }
+        let chunks = if body_bytes == transformed {
+            response_chunks
+        } else {
+            Vec::new()
+        };
+        (transformed, chunks)
+    };
 
-        #[cfg(feature = "scripting")]
-        if let Some(script) = route.transform.on_record.as_ref()
-            && let Err(err) = apply_on_record_script(&route.route_ref, script, &mut recording).await
-        {
-            tracing::debug!("failed to run on_record script: {err}");
-            respond!(
-                Some(upstream_latency),
-                proxy_simple_response(StatusCode::INTERNAL_SERVER_ERROR, "on_record script failed")
-            );
-        }
-
-        let request_query_norm = normalized_query_from_request_uri(recording.request_uri.as_str());
-        let pre_redaction_response_body = recording.response_body.clone();
-        recording.request_uri =
-            redact_recording_request_uri(recording.request_uri.as_str(), route.redact.as_ref());
-        recording.request_headers =
-            redact_recording_headers(recording.request_headers, route.redact.as_ref());
-        recording.response_headers =
-            redact_recording_headers(recording.response_headers, route.redact.as_ref());
-        recording.response_trailers =
-            redact_recording_headers(recording.response_trailers, route.redact.as_ref());
-        recording.request_body =
-            redact_recording_body_json(recording.request_body.as_slice(), route.redact.as_ref());
-        recording.response_body =
-            redact_recording_body_json(recording.response_body.as_slice(), route.redact.as_ref());
-        let response_chunks = response_chunks_for_storage(
-            pre_redaction_response_body.as_slice(),
-            recording.response_body.as_slice(),
-            response_chunks,
-        );
-
-        match storage
-            .insert_recording_with_query_norm(recording, Some(request_query_norm))
-            .await
-        {
-            Ok(recording_id) => {
-                state.status.increment_active_session_recordings_total();
-                if let Err(err) = storage
-                    .insert_response_chunks(recording_id, response_chunks)
-                    .await
-                {
-                    tracing::debug!("failed to persist response chunks: {err}");
-                }
-            }
-            Err(err) => tracing::debug!("failed to persist recording: {err}"),
-        }
+    if let Some(capture) = capture {
+        let mut capture = capture(&parts);
+        capture.draft.recording.response_body = body_bytes.to_vec();
+        capture.draft.recording.response_trailers = header_map_to_vec(&trailers);
+        capture.draft.chunks = response_chunks;
+        capture.finish(&state.commits);
     }
 
     respond!(
@@ -4019,75 +3934,6 @@ async fn handle_proxy_request(
             with_response_trailers(boxed_full(body_bytes), trailers)
         )
     );
-}
-
-fn response_chunks_for_storage(
-    original_body: &[u8],
-    stored_body: &[u8],
-    chunks: Vec<ResponseChunk>,
-) -> Vec<ResponseChunk> {
-    if chunks.is_empty() {
-        return Vec::new();
-    }
-
-    if original_body == stored_body {
-        return chunks;
-    }
-
-    rechunk_stored_body_preserving_metadata(stored_body, chunks)
-}
-
-fn rechunk_stored_body_preserving_metadata(
-    stored_body: &[u8],
-    chunks: Vec<ResponseChunk>,
-) -> Vec<ResponseChunk> {
-    if chunks.is_empty() {
-        return Vec::new();
-    }
-
-    let chunk_count = chunks.len();
-    let total_original_len = chunks
-        .iter()
-        .map(|chunk| chunk.chunk_body.len() as u128)
-        .sum::<u128>();
-    let stored_len = stored_body.len();
-    let stored_len_u128 = stored_len as u128;
-
-    // If the original stream body was empty, keep chunk metadata and place the stored body
-    // in the last chunk so replay still emits the original number of chunks in order.
-    if total_original_len == 0 {
-        return chunks
-            .into_iter()
-            .enumerate()
-            .map(|(idx, mut chunk)| {
-                chunk.chunk_body = if idx + 1 == chunk_count {
-                    stored_body.to_vec()
-                } else {
-                    Vec::new()
-                };
-                chunk
-            })
-            .collect();
-    }
-
-    let mut consumed_original_len = 0u128;
-    let mut rechunked = Vec::with_capacity(chunk_count);
-    for (idx, mut chunk) in chunks.into_iter().enumerate() {
-        let chunk_original_len = chunk.chunk_body.len() as u128;
-        let next_consumed_original_len = consumed_original_len.saturating_add(chunk_original_len);
-        let start = ((consumed_original_len * stored_len_u128) / total_original_len) as usize;
-        let end = if idx + 1 == chunk_count {
-            stored_len
-        } else {
-            ((next_consumed_original_len * stored_len_u128) / total_original_len) as usize
-        };
-
-        chunk.chunk_body = stored_body[start..end].to_vec();
-        rechunked.push(chunk);
-        consumed_original_len = next_consumed_original_len;
-    }
-
-    rechunked
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -4253,12 +4099,16 @@ fn response_from_recording(
         ..
     } = recording;
     let body_len = response_body.len();
+    let response_chunks =
+        response_chunks.filter(|chunks| crate::storage::valid_chunk_boundaries(chunks, body_len));
     let use_chunk_stream = response_chunks
         .as_ref()
         .map(|chunks| !chunks.is_empty())
         .unwrap_or(false);
     let body = match response_chunks {
-        Some(chunks) if !chunks.is_empty() => boxed_replay_chunks(chunks, preserve_timing),
+        Some(chunks) if !chunks.is_empty() => {
+            ReplayChunkBody::new(Bytes::from(response_body), chunks, preserve_timing).boxed()
+        }
         _ => boxed_full(Bytes::from(response_body)),
     };
     let trailers = recorded_header_map(response_trailers);
@@ -5276,7 +5126,7 @@ async fn apply_on_record_script(
     route_ref: &str,
     script: &LoadedScript,
     recording: &mut Recording,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let ScriptHeaderProjection {
         utf8_headers: request_utf8_headers,
         binary_headers: request_binary_headers,
@@ -5313,8 +5163,9 @@ async fn apply_on_record_script(
         script_recording.response.headers,
         response_binary_headers,
     )?;
+    let changed = recording.response_body != script_recording.response.body;
     recording.response_body = script_recording.response.body;
-    Ok(())
+    Ok(changed)
 }
 
 #[cfg(feature = "scripting")]
@@ -5324,7 +5175,6 @@ async fn apply_on_replay_script(
     recording: &mut Recording,
     response_chunks: &mut Option<Vec<ResponseChunk>>,
 ) -> anyhow::Result<()> {
-    let original_body = recording.response_body.clone();
     let ScriptHeaderProjection {
         utf8_headers: response_utf8_headers,
         binary_headers: response_binary_headers,
@@ -5340,16 +5190,10 @@ async fn apply_on_replay_script(
     recording.response_status = response.status;
     recording.response_headers =
         script_headers_to_recording_headers(response.headers, response_binary_headers)?;
-    recording.response_body = response.body;
-
-    if let Some(chunks) = response_chunks.take() {
-        let adjusted = response_chunks_for_storage(
-            original_body.as_slice(),
-            recording.response_body.as_slice(),
-            chunks,
-        );
-        *response_chunks = Some(adjusted).filter(|chunks| !chunks.is_empty());
+    if recording.response_body != response.body {
+        *response_chunks = None;
     }
+    recording.response_body = response.body;
     Ok(())
 }
 
@@ -5713,13 +5557,13 @@ fn admin_status_response(status: &RuntimeStatus) -> Response<Full<Bytes>> {
 }
 
 fn admin_mode_response(state: &AdminState) -> Response<Full<Bytes>> {
-    let runtime_override_mode = *state
-        .runtime_mode_override
+    let runtime = state
+        .runtime_config
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let payload = AdminModeResponse {
-        runtime_override_mode,
-        default_mode: state.config_default_mode,
+        runtime_override_mode: runtime.mode_override,
+        default_mode: runtime.default_mode,
     };
     admin_json_response(StatusCode::OK, &payload)
 }
@@ -6243,22 +6087,14 @@ async fn admin_handler(
                 };
 
                 let payload = {
-                    let mut runtime_mode = state
-                        .runtime_mode_override
-                        .write()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    *runtime_mode = Some(mode_request.mode);
-                    let mut runtime_config = state
+                    let mut runtime = state
                         .runtime_config
                         .write()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    for route in &mut runtime_config.routes {
-                        route.mode = mode_request.mode;
-                        route.cache_miss = route_cache_miss_policy_for_mode(mode_request.mode);
-                    }
+                    Arc::make_mut(&mut runtime).override_mode(mode_request.mode);
                     AdminModeResponse {
-                        runtime_override_mode: *runtime_mode,
-                        default_mode: state.config_default_mode,
+                        runtime_override_mode: runtime.mode_override,
+                        default_mode: runtime.default_mode,
                     }
                 };
                 Ok(admin_json_response(StatusCode::OK, &payload))
@@ -6809,14 +6645,6 @@ fn request_uri_for_recording(uri: &Uri) -> String {
         .unwrap_or_else(|| uri.path().to_owned())
 }
 
-fn recording_query_from_uri(uri: &str) -> Option<&str> {
-    uri.split_once('?').map(|(_, query)| query)
-}
-
-fn normalized_query_from_request_uri(uri: &str) -> String {
-    matching::normalized_query_fingerprint(recording_query_from_uri(uri))
-}
-
 fn redact_recording_request_uri(uri: &str, redact: Option<&RedactConfig>) -> String {
     redact_query_params_in_uri(uri, redact)
 }
@@ -7078,14 +6906,14 @@ mod tests {
         forward_proxy_upstream_uri, lookup_recording_for_request_with_subset_limit, mode_log_label,
         normalize_tunneled_https_request_uri, redact_recording_body_json, redact_recording_headers,
         redact_recording_request_uri, request_runtime_config_for_path,
-        reserve_delay_for_bucket_with_limits, resolve_request_url_log_mode,
-        response_chunks_for_storage, sanitize_match_key, select_route, summarize_route_diff,
+        reserve_delay_for_bucket_with_limits, resolve_request_url_log_mode, sanitize_match_key,
+        select_route, summarize_route_diff,
     };
     use crate::config::{
         BodyOversizePolicy, CacheMissPolicy, Config, RedactConfig, RequestUrlLogMode, RouteConfig,
         RouteMatchConfig, RouteMode,
     };
-    use crate::storage::{Recording, ResponseChunk, Storage};
+    use crate::storage::{Recording, Storage};
     use serde_json::Value;
     use tracing_subscriber::{filter::LevelFilter, fmt::MakeWriter};
 
@@ -7093,8 +6921,8 @@ mod tests {
         path_exact: Option<&str>,
         path_prefix: Option<&str>,
         path_regex: Option<&str>,
-    ) -> ProxyRoute {
-        ProxyRoute {
+    ) -> Arc<ProxyRoute> {
+        Arc::new(ProxyRoute {
             route_ref: "test-route".to_owned(),
             path_prefix: path_prefix.map(str::to_owned),
             path_exact: path_exact.map(str::to_owned),
@@ -7110,7 +6938,7 @@ mod tests {
             rate_limit: None,
             redact: None,
             transform: super::RouteTransformScripts::default(),
-        }
+        })
     }
 
     #[test]
@@ -7168,6 +6996,7 @@ mod tests {
     #[test]
     fn request_runtime_config_snapshot_keeps_route_and_limit_together() {
         let runtime_config = super::ProxyRuntimeConfig {
+            mode_override: None,
             routes: vec![test_route(Some("/v2/snapshot"), None, None)],
             default_mode: RouteMode::PassthroughCache,
             max_body_bytes: 256,
@@ -7184,6 +7013,7 @@ mod tests {
     #[test]
     fn request_runtime_config_uses_default_mode_for_unmatched_paths() {
         let runtime_config = super::ProxyRuntimeConfig {
+            mode_override: None,
             routes: vec![test_route(Some("/v2/matched"), None, None)],
             default_mode: RouteMode::Replay,
             max_body_bytes: 512,
@@ -7455,6 +7285,7 @@ mod tests {
     #[test]
     fn summarize_route_diff_detects_added_removed_and_changed_routes() {
         let current = super::ProxyRuntimeConfig {
+            mode_override: None,
             routes: vec![
                 test_route(Some("/v1/stable"), None, None),
                 test_route(Some("/v1/removed"), None, None),
@@ -7464,13 +7295,14 @@ mod tests {
             max_body_bytes: 64,
         };
         let mut changed_redaction_route = test_route(Some("/v1/redacted"), None, None);
-        changed_redaction_route.redact = Some(RedactConfig {
+        Arc::make_mut(&mut changed_redaction_route).redact = Some(RedactConfig {
             headers: vec!["authorization".to_owned()],
             body_json: vec!["$.token".to_owned()],
             query_params: Vec::new(),
             placeholder: None,
         });
         let next = super::ProxyRuntimeConfig {
+            mode_override: None,
             routes: vec![
                 test_route(Some("/v1/stable"), None, None),
                 changed_redaction_route,
@@ -7491,6 +7323,7 @@ mod tests {
     #[test]
     fn summarize_route_diff_classifies_reordered_routes_as_add_remove() {
         let current = super::ProxyRuntimeConfig {
+            mode_override: None,
             routes: vec![
                 test_route(Some("/v1/alpha"), None, None),
                 test_route(Some("/v1/bravo"), None, None),
@@ -7500,6 +7333,7 @@ mod tests {
             max_body_bytes: 64,
         };
         let next = super::ProxyRuntimeConfig {
+            mode_override: None,
             routes: vec![
                 test_route(Some("/v1/charlie"), None, None),
                 test_route(Some("/v1/alpha"), None, None),
@@ -7519,6 +7353,7 @@ mod tests {
     #[test]
     fn summarize_route_diff_detects_removed_routes() {
         let current = super::ProxyRuntimeConfig {
+            mode_override: None,
             routes: vec![
                 test_route(Some("/v1/keep"), None, None),
                 test_route(Some("/v1/removed"), None, None),
@@ -7527,6 +7362,7 @@ mod tests {
             max_body_bytes: 64,
         };
         let next = super::ProxyRuntimeConfig {
+            mode_override: None,
             routes: vec![test_route(Some("/v1/keep"), None, None)],
             default_mode: RouteMode::PassthroughCache,
             max_body_bytes: 64,
@@ -8267,57 +8103,6 @@ ca_key = "{}"
             !output.contains(&expression),
             "log output leaked raw expression: {output}"
         );
-    }
-
-    #[test]
-    fn response_chunks_for_storage_preserves_chunk_metadata_when_redaction_changes_body() {
-        let original_body = br#"{"secret":"top-secret-1","items":[{"content":"top-secret-2"},{"content":"keep-me"}]}"#;
-        let stored_body =
-            br#"{"secret":"[REDACTED]","items":[{"content":"[REDACTED]"},{"content":"keep-me"}]}"#;
-        let chunks = vec![
-            ResponseChunk {
-                chunk_index: 0,
-                offset_ms: 0,
-                chunk_body: original_body[..26].to_vec(),
-            },
-            ResponseChunk {
-                chunk_index: 1,
-                offset_ms: 7,
-                chunk_body: original_body[26..58].to_vec(),
-            },
-            ResponseChunk {
-                chunk_index: 2,
-                offset_ms: 15,
-                chunk_body: original_body[58..].to_vec(),
-            },
-        ];
-
-        let stored_chunks = response_chunks_for_storage(original_body, stored_body, chunks);
-        assert_eq!(stored_chunks.len(), 3);
-        assert_eq!(
-            stored_chunks
-                .iter()
-                .map(|chunk| chunk.chunk_index)
-                .collect::<Vec<_>>(),
-            vec![0, 1, 2]
-        );
-        assert_eq!(
-            stored_chunks
-                .iter()
-                .map(|chunk| chunk.offset_ms)
-                .collect::<Vec<_>>(),
-            vec![0, 7, 15]
-        );
-
-        let reconstructed = stored_chunks
-            .iter()
-            .flat_map(|chunk| chunk.chunk_body.iter().copied())
-            .collect::<Vec<_>>();
-        assert_eq!(reconstructed, stored_body);
-
-        let stored_text = String::from_utf8_lossy(&reconstructed);
-        assert!(!stored_text.contains("top-secret-1"));
-        assert!(!stored_text.contains("top-secret-2"));
     }
 
     #[test]

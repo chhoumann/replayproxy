@@ -132,6 +132,11 @@ Lua hooks require a build with scripting enabled:
 cargo run --features scripting -- serve --config ./examples/replayproxy.llm-redacted.toml
 ```
 
+Without an `on_response` hook, record mode forwards response data and trailers as they
+arrive. Responses larger than `proxy.max_body_bytes` still reach the client in full and
+are skipped for recording. Completed responses are saved in the background. Graceful
+shutdown waits for pending writes. If `on_record` fails, the recording is skipped.
+
 When `body_oversize = "bypass-cache"` is configured, transform hooks still default to strict
 buffering behavior for safety. To allow oversized requests/responses to bypass cache instead of
 returning `413`/`502`, set:

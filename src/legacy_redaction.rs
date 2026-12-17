@@ -7,32 +7,28 @@ use crate::storage::Recording;
 const LEGACY_REDACTION_PLACEHOLDER: &str = "[REDACTED]";
 const FORM_URLENCODED_CONTENT_TYPE: &str = "application/x-www-form-urlencoded";
 
+/// Returns whether the response body changed and chunk boundaries must be discarded.
 pub(crate) fn scrub_recording_for_legacy_redaction(recording: &mut Recording) -> bool {
-    let mut changed = false;
-
-    changed |= scrub_headers(&mut recording.request_headers);
-    changed |= scrub_headers(&mut recording.response_headers);
-    changed |= scrub_headers(&mut recording.response_trailers);
+    scrub_headers(&mut recording.request_headers);
+    scrub_headers(&mut recording.response_headers);
+    scrub_headers(&mut recording.response_trailers);
 
     let (request_body, request_changed) =
         scrub_body(&recording.request_body, &recording.request_headers);
     if request_changed {
         recording.request_body = request_body;
-        changed = true;
     }
 
     let (response_body, response_changed) =
         scrub_body(&recording.response_body, &recording.response_headers);
     if response_changed {
         recording.response_body = response_body;
-        changed = true;
     }
 
-    changed
+    response_changed
 }
 
-fn scrub_headers(headers: &mut [(String, Vec<u8>)]) -> bool {
-    let mut changed = false;
+fn scrub_headers(headers: &mut [(String, Vec<u8>)]) {
     let placeholder = LEGACY_REDACTION_PLACEHOLDER.as_bytes();
     for (name, value) in headers {
         if !is_sensitive_key(name) {
@@ -42,9 +38,7 @@ fn scrub_headers(headers: &mut [(String, Vec<u8>)]) -> bool {
             continue;
         }
         *value = placeholder.to_vec();
-        changed = true;
     }
-    changed
 }
 
 fn scrub_json_body(body: &[u8]) -> (Vec<u8>, bool) {

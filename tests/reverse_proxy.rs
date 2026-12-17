@@ -10353,3 +10353,86 @@ fn json_bytes(value: &Value) -> Vec<u8> {
         .map(|item| u8::try_from(item.as_u64().unwrap()).unwrap())
         .collect()
 }
+
+#[test]
+fn concurrent_admin_mode_switches_preserve_forward_on_miss() {
+    // A lock cycle can block the runtime itself, including its timer driver.
+    let (done, wait) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(stress_admin_mode());
+        done.send(()).unwrap();
+    });
+    assert!(
+        !matches!(
+            wait.recv_timeout(Duration::from_secs(10)),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        ),
+        "admin mode deadlocked with request configuration"
+    );
+    worker.join().unwrap();
+}
+
+async fn stress_admin_mode() {
+    let (addr, _requests, shutdown) = spawn_upstream().await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = replayproxy::config::Config::from_toml_str(&format!(
+        r#"
+[proxy]
+listen = "127.0.0.1:0"
+admin_port = 0
+[storage]
+path = "{}"
+active_session = "default"
+[[routes]]
+path_prefix = "/api"
+upstream = "http://{addr}"
+mode = "record"
+cache_miss = "forward"
+"#,
+        dir.path().display()
+    ))
+    .unwrap();
+    let proxy = replayproxy::proxy::serve(&config).await.unwrap();
+    let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build_http();
+    let admin = format!("http://{}/_admin/mode", proxy.admin_listen_addr.unwrap());
+    let miss = format!("http://{}/unmatched", proxy.listen_addr);
+    let switches = async {
+        for mode in ["record", "replay"].into_iter().cycle().take(500) {
+            let req = Request::post(&admin)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(format!(r#"{{"mode":"{mode}"}}"#))))
+                .unwrap();
+            let res = client.request(req).await.unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            res.into_body().collect().await.unwrap();
+        }
+    };
+    let traffic = async {
+        for _ in 0..500 {
+            let res = client.get(miss.parse().unwrap()).await.unwrap();
+            assert_eq!(res.status(), StatusCode::NOT_FOUND);
+            res.into_body().collect().await.unwrap();
+        }
+    };
+    tokio::join!(switches, traffic);
+    let res = client
+        .get(
+            format!("http://{}/api/miss", proxy.listen_addr)
+                .parse()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        res.status(),
+        StatusCode::CREATED,
+        "mode override clobbered cache_miss=forward"
+    );
+    proxy.shutdown().await;
+    shutdown().await.unwrap();
+}

@@ -173,7 +173,9 @@ pub async fn serve(config: &Config) -> anyhow::Result<ProxyHandle> {
         ),
         None => None,
     };
-    let runtime_config = Arc::new(RwLock::new(ProxyRuntimeConfig::from_config(config)?));
+    let runtime_config = Arc::new(RwLock::new(Arc::new(ProxyRuntimeConfig::from_config(
+        config,
+    )?)));
     let session_runtime = Arc::new(RwLock::new(ActiveSessionRuntime::from_config(config)?));
     let initial_recordings_total = active_session_recordings_total(&session_runtime).await;
     let runtime_status = Arc::new(RuntimeStatus::new(
@@ -204,7 +206,6 @@ pub async fn serve(config: &Config) -> anyhow::Result<ProxyHandle> {
     let client = build_http_client()?;
     let h2_upstream_client = build_http2_only_client()?;
     let mitm_tls = build_mitm_tls_state(config)?;
-    let runtime_mode_override = Arc::new(RwLock::new(None));
     let record_rate_limiters = Arc::new(RecordRateLimiterRegistry::default());
     let request_url_log_mode = resolve_request_url_log_mode(config);
 
@@ -214,7 +215,6 @@ pub async fn serve(config: &Config) -> anyhow::Result<ProxyHandle> {
         h2_upstream_client,
         Arc::clone(&runtime_status),
         Arc::clone(&session_runtime),
-        Arc::clone(&runtime_mode_override),
         request_url_log_mode,
         mitm_tls,
         Arc::clone(&record_rate_limiters),
@@ -291,8 +291,6 @@ pub async fn serve(config: &Config) -> anyhow::Result<ProxyHandle> {
             metrics_enabled,
             config_reloader,
             admin_api_token: config.proxy.admin_api_token.clone(),
-            config_default_mode: config.proxy.mode.unwrap_or(RouteMode::PassthroughCache),
-            runtime_mode_override: Arc::clone(&runtime_mode_override),
         });
         let admin_join = tokio::spawn(async move {
             loop {
@@ -665,9 +663,12 @@ struct GrpcProtoAwareMatchInput {
     body_json_paths: Vec<String>,
 }
 
+type SharedRuntime = Arc<RwLock<Arc<ProxyRuntimeConfig>>>;
+
 #[derive(Debug, Clone)]
 struct ProxyRuntimeConfig {
-    routes: Vec<ProxyRoute>,
+    mode_override: Option<RouteMode>,
+    routes: Vec<Arc<ProxyRoute>>,
     default_mode: RouteMode,
     max_body_bytes: usize,
 }
@@ -858,14 +859,14 @@ fn queued_requests_from_available_tokens(available_tokens: f64) -> usize {
     (-available_tokens).ceil() as usize
 }
 
-fn route_cache_miss_policy_for_mode(mode: RouteMode) -> CacheMissPolicy {
-    match mode {
-        RouteMode::Replay => CacheMissPolicy::Error,
-        RouteMode::Record | RouteMode::PassthroughCache => CacheMissPolicy::Forward,
-    }
-}
-
 impl ProxyRuntimeConfig {
+    fn override_mode(&mut self, mode: RouteMode) {
+        self.mode_override = Some(mode);
+        for route in &mut self.routes {
+            Arc::make_mut(route).mode = mode;
+        }
+    }
+
     fn from_config(config: &Config) -> anyhow::Result<Self> {
         let default_mode = config.proxy.mode.unwrap_or(RouteMode::PassthroughCache);
         let mut parsed_routes = Vec::with_capacity(config.routes.len());
@@ -887,17 +888,14 @@ impl ProxyRuntimeConfig {
                 };
 
             let mode = route.mode.unwrap_or(default_mode);
-            let cache_miss = route
-                .cache_miss
-                .unwrap_or(route_cache_miss_policy_for_mode(mode));
-            parsed_routes.push(ProxyRoute {
+            parsed_routes.push(Arc::new(ProxyRoute {
                 route_ref: route_ref.clone(),
                 path_prefix: route.path_prefix.clone(),
                 path_exact: route.path_exact.clone(),
                 path_regex,
                 upstream,
                 mode,
-                cache_miss,
+                cache_miss: route.cache_miss.unwrap_or(CacheMissPolicy::Error),
                 body_oversize: route.body_oversize.unwrap_or(BodyOversizePolicy::Error),
                 match_config: route.match_.clone(),
                 streaming: route.streaming.clone(),
@@ -917,10 +915,11 @@ impl ProxyRuntimeConfig {
                     route.transform.as_ref(),
                     config.source_path(),
                 )?,
-            });
+            }));
         }
 
         Ok(Self {
+            mode_override: None,
             routes: parsed_routes,
             default_mode,
             max_body_bytes: config.proxy.max_body_bytes,
@@ -1263,20 +1262,18 @@ struct RuntimeStatus {
 #[derive(Debug)]
 struct AdminState {
     status: Arc<RuntimeStatus>,
-    runtime_config: Arc<RwLock<ProxyRuntimeConfig>>,
+    runtime_config: SharedRuntime,
     session_manager: Option<SessionManager>,
     session_runtime: Arc<RwLock<ActiveSessionRuntime>>,
     metrics_enabled: bool,
     config_reloader: Option<Arc<ConfigReloader>>,
     admin_api_token: Option<String>,
-    config_default_mode: RouteMode,
-    runtime_mode_override: Arc<RwLock<Option<RouteMode>>>,
 }
 
 #[derive(Debug)]
 struct ConfigReloader {
     source_path: PathBuf,
-    runtime_config: Arc<RwLock<ProxyRuntimeConfig>>,
+    runtime_config: SharedRuntime,
     status: Arc<RuntimeStatus>,
     admin_api_token: Option<String>,
     reload_lock: AsyncMutex<()>,
@@ -1853,7 +1850,7 @@ fn summarize_route_diff(
 
 fn find_unmatched_matching_route_index(
     route: &ProxyRoute,
-    routes: &[ProxyRoute],
+    routes: &[Arc<ProxyRoute>],
     matched: &[bool],
 ) -> Option<usize> {
     routes
@@ -1967,19 +1964,22 @@ impl ConfigReloader {
                 "config reload detected `proxy.admin_api_token` change; restart required to apply admin API auth updates"
             );
         }
-        let next_runtime = ProxyRuntimeConfig::from_config(&config)?;
+        let mut next_runtime = ProxyRuntimeConfig::from_config(&config)?;
 
         let (route_diff, routes_before, max_body_bytes_before, routes_after, max_body_bytes_after) = {
             let mut runtime_config = self
                 .runtime_config
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(mode) = runtime_config.mode_override {
+                next_runtime.override_mode(mode);
+            }
             let route_diff = summarize_route_diff(&runtime_config, &next_runtime);
             let routes_before = runtime_config.routes.len();
             let max_body_bytes_before = runtime_config.max_body_bytes;
             let routes_after = next_runtime.routes.len();
             let max_body_bytes_after = next_runtime.max_body_bytes;
-            *runtime_config = next_runtime;
+            *runtime_config = Arc::new(next_runtime);
             (
                 route_diff,
                 routes_before,
@@ -2201,12 +2201,11 @@ fn absolute_watch_path(path: &std::path::Path) -> PathBuf {
 #[derive(Debug)]
 struct ProxyState {
     websocket_shutdown: watch::Sender<bool>,
-    runtime_config: Arc<RwLock<ProxyRuntimeConfig>>,
+    runtime_config: SharedRuntime,
     client: HttpClient,
     h2_upstream_client: HttpClient,
     session_runtime: Arc<RwLock<ActiveSessionRuntime>>,
     status: Arc<RuntimeStatus>,
-    runtime_mode_override: Arc<RwLock<Option<RouteMode>>>,
     request_url_log_mode: RequestUrlLogMode,
     mitm_tls: Option<Arc<MitmTlsState>>,
     record_rate_limiters: Arc<RecordRateLimiterRegistry>,
@@ -2220,12 +2219,11 @@ struct MitmTlsState {
 impl ProxyState {
     #[allow(clippy::too_many_arguments)]
     fn new(
-        runtime_config: Arc<RwLock<ProxyRuntimeConfig>>,
+        runtime_config: SharedRuntime,
         client: HttpClient,
         h2_upstream_client: HttpClient,
         status: Arc<RuntimeStatus>,
         session_runtime: Arc<RwLock<ActiveSessionRuntime>>,
-        runtime_mode_override: Arc<RwLock<Option<RouteMode>>>,
         request_url_log_mode: RequestUrlLogMode,
         mitm_tls: Option<Arc<MitmTlsState>>,
         record_rate_limiters: Arc<RecordRateLimiterRegistry>,
@@ -2237,7 +2235,6 @@ impl ProxyState {
             h2_upstream_client,
             session_runtime,
             status,
-            runtime_mode_override,
             request_url_log_mode,
             mitm_tls,
             record_rate_limiters,
@@ -2248,20 +2245,9 @@ impl ProxyState {
         let runtime_config = self
             .runtime_config
             .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut request_config = request_runtime_config_for_path(&runtime_config, path);
-        let runtime_mode_override = *self
-            .runtime_mode_override
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(mode) = runtime_mode_override {
-            request_config.mode = mode;
-            if let Some(route) = request_config.route.as_mut() {
-                route.mode = mode;
-                route.cache_miss = route_cache_miss_policy_for_mode(mode);
-            }
-        }
-        request_config
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        request_runtime_config_for_path(&runtime_config, path)
     }
 
     fn active_session_snapshot(&self) -> ActiveSessionRuntime {
@@ -2274,7 +2260,7 @@ impl ProxyState {
 
 #[derive(Debug, Clone)]
 struct RequestRuntimeConfig {
-    route: Option<ProxyRoute>,
+    route: Option<Arc<ProxyRoute>>,
     mode: RouteMode,
     max_body_bytes: usize,
 }
@@ -2287,6 +2273,7 @@ fn request_runtime_config_for_path(
     let mode = route
         .as_ref()
         .map(|route| route.mode)
+        .or(runtime_config.mode_override)
         .unwrap_or(runtime_config.default_mode);
     RequestRuntimeConfig {
         route,
@@ -2307,7 +2294,7 @@ fn unmatched_fallback_route(mode: RouteMode) -> ProxyRoute {
         path_regex: None,
         upstream: None,
         mode,
-        cache_miss: route_cache_miss_policy_for_mode(mode),
+        cache_miss: CacheMissPolicy::Error,
         body_oversize: BodyOversizePolicy::Error,
         match_config: None,
         streaming: None,
@@ -2349,7 +2336,7 @@ impl ProxyRoute {
     }
 }
 
-fn select_route<'a>(routes: &'a [ProxyRoute], path: &str) -> Option<&'a ProxyRoute> {
+fn select_route<'a>(routes: &'a [Arc<ProxyRoute>], path: &str) -> Option<&'a Arc<ProxyRoute>> {
     routes
         .iter()
         .enumerate()
@@ -2878,7 +2865,7 @@ async fn handle_proxy_request(
         Some(route) => route,
         None => {
             if unmatched_mode_applies(req.method(), req.uri()) {
-                unmatched_fallback_route(request_runtime_config.mode)
+                Arc::new(unmatched_fallback_route(request_runtime_config.mode))
             } else {
                 respond!(
                     None,
@@ -3078,7 +3065,8 @@ async fn handle_proxy_request(
                         .status
                         .cache_misses_total
                         .fetch_add(1, Ordering::Relaxed);
-                    if route.cache_miss == CacheMissPolicy::Error {
+                    if route.cache_miss == CacheMissPolicy::Error
+                    {
                         respond!(
                             None,
                             replay_miss_response(
@@ -3668,7 +3656,8 @@ async fn handle_proxy_request(
                         .status
                         .cache_misses_total
                         .fetch_add(1, Ordering::Relaxed);
-                    if route.cache_miss == CacheMissPolicy::Error {
+                    if route.cache_miss == CacheMissPolicy::Error
+                    {
                         respond!(
                             None,
                             replay_miss_response(&route, &active_session_name, match_key,)
@@ -5713,13 +5702,13 @@ fn admin_status_response(status: &RuntimeStatus) -> Response<Full<Bytes>> {
 }
 
 fn admin_mode_response(state: &AdminState) -> Response<Full<Bytes>> {
-    let runtime_override_mode = *state
-        .runtime_mode_override
+    let runtime = state
+        .runtime_config
         .read()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let payload = AdminModeResponse {
-        runtime_override_mode,
-        default_mode: state.config_default_mode,
+        runtime_override_mode: runtime.mode_override,
+        default_mode: runtime.default_mode,
     };
     admin_json_response(StatusCode::OK, &payload)
 }
@@ -6243,22 +6232,14 @@ async fn admin_handler(
                 };
 
                 let payload = {
-                    let mut runtime_mode = state
-                        .runtime_mode_override
-                        .write()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    *runtime_mode = Some(mode_request.mode);
-                    let mut runtime_config = state
+                    let mut runtime = state
                         .runtime_config
                         .write()
                         .unwrap_or_else(|poisoned| poisoned.into_inner());
-                    for route in &mut runtime_config.routes {
-                        route.mode = mode_request.mode;
-                        route.cache_miss = route_cache_miss_policy_for_mode(mode_request.mode);
-                    }
+                    Arc::make_mut(&mut runtime).override_mode(mode_request.mode);
                     AdminModeResponse {
-                        runtime_override_mode: *runtime_mode,
-                        default_mode: state.config_default_mode,
+                        runtime_override_mode: runtime.mode_override,
+                        default_mode: runtime.default_mode,
                     }
                 };
                 Ok(admin_json_response(StatusCode::OK, &payload))
@@ -7093,8 +7074,8 @@ mod tests {
         path_exact: Option<&str>,
         path_prefix: Option<&str>,
         path_regex: Option<&str>,
-    ) -> ProxyRoute {
-        ProxyRoute {
+    ) -> Arc<ProxyRoute> {
+        Arc::new(ProxyRoute {
             route_ref: "test-route".to_owned(),
             path_prefix: path_prefix.map(str::to_owned),
             path_exact: path_exact.map(str::to_owned),
@@ -7110,7 +7091,7 @@ mod tests {
             rate_limit: None,
             redact: None,
             transform: super::RouteTransformScripts::default(),
-        }
+        })
     }
 
     #[test]
@@ -7168,6 +7149,7 @@ mod tests {
     #[test]
     fn request_runtime_config_snapshot_keeps_route_and_limit_together() {
         let runtime_config = super::ProxyRuntimeConfig {
+            mode_override: None,
             routes: vec![test_route(Some("/v2/snapshot"), None, None)],
             default_mode: RouteMode::PassthroughCache,
             max_body_bytes: 256,
@@ -7184,6 +7166,7 @@ mod tests {
     #[test]
     fn request_runtime_config_uses_default_mode_for_unmatched_paths() {
         let runtime_config = super::ProxyRuntimeConfig {
+            mode_override: None,
             routes: vec![test_route(Some("/v2/matched"), None, None)],
             default_mode: RouteMode::Replay,
             max_body_bytes: 512,
@@ -7455,6 +7438,7 @@ mod tests {
     #[test]
     fn summarize_route_diff_detects_added_removed_and_changed_routes() {
         let current = super::ProxyRuntimeConfig {
+            mode_override: None,
             routes: vec![
                 test_route(Some("/v1/stable"), None, None),
                 test_route(Some("/v1/removed"), None, None),
@@ -7464,13 +7448,14 @@ mod tests {
             max_body_bytes: 64,
         };
         let mut changed_redaction_route = test_route(Some("/v1/redacted"), None, None);
-        changed_redaction_route.redact = Some(RedactConfig {
+        Arc::make_mut(&mut changed_redaction_route).redact = Some(RedactConfig {
             headers: vec!["authorization".to_owned()],
             body_json: vec!["$.token".to_owned()],
             query_params: Vec::new(),
             placeholder: None,
         });
         let next = super::ProxyRuntimeConfig {
+            mode_override: None,
             routes: vec![
                 test_route(Some("/v1/stable"), None, None),
                 changed_redaction_route,
@@ -7491,6 +7476,7 @@ mod tests {
     #[test]
     fn summarize_route_diff_classifies_reordered_routes_as_add_remove() {
         let current = super::ProxyRuntimeConfig {
+            mode_override: None,
             routes: vec![
                 test_route(Some("/v1/alpha"), None, None),
                 test_route(Some("/v1/bravo"), None, None),
@@ -7500,6 +7486,7 @@ mod tests {
             max_body_bytes: 64,
         };
         let next = super::ProxyRuntimeConfig {
+            mode_override: None,
             routes: vec![
                 test_route(Some("/v1/charlie"), None, None),
                 test_route(Some("/v1/alpha"), None, None),
@@ -7519,6 +7506,7 @@ mod tests {
     #[test]
     fn summarize_route_diff_detects_removed_routes() {
         let current = super::ProxyRuntimeConfig {
+            mode_override: None,
             routes: vec![
                 test_route(Some("/v1/keep"), None, None),
                 test_route(Some("/v1/removed"), None, None),
@@ -7527,6 +7515,7 @@ mod tests {
             max_body_bytes: 64,
         };
         let next = super::ProxyRuntimeConfig {
+            mode_override: None,
             routes: vec![test_route(Some("/v1/keep"), None, None)],
             default_mode: RouteMode::PassthroughCache,
             max_body_bytes: 64,

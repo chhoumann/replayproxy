@@ -127,7 +127,7 @@ Recordings are organized into **named sessions** (inspired by VCR cassettes):
 
 First-class support for streamed responses (SSE, chunked transfer encoding):
 
-- **Recording**: Store each chunk individually with its timestamp offset from the start of the response.
+- **Recording**: Forward frames as they arrive unless an `on_response` hook needs the full body. Store the response once with byte boundaries and elapsed time per chunk. Drop capture on overflow and continue forwarding.
 - **Replay with preserved timing**: Replay chunks with the original inter-chunk delays to faithfully simulate upstream behavior.
 - **Replay fast mode**: Optionally replay all chunks immediately (configurable per route, useful for CI).
 
@@ -226,7 +226,7 @@ Acceptance expectations:
 ### Primary: SQLite
 
 - Single `.db` file per session (stored in `~/.replayproxy/sessions/<name>/recordings.db`).
-- Schema stores: request method, URL, headers, body (or body hash), response status, headers, body, chunks (for streaming), timestamps, match key hash.
+- Schema stores: request method, URL, headers, body (or body hash), response status, headers, body, chunk offsets (for streaming), trailers, timestamps, match key hash.
 - WAL mode for concurrent read/write access.
 
 #### SQLite schema (v1)

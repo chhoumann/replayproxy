@@ -10,9 +10,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     legacy_redaction, session,
-    session_export::{EXPORT_MANIFEST_VERSION_V1, EXPORT_MANIFEST_VERSION_V2, SessionExportFormat},
+    session_export::{
+        CURRENT_EXPORT_MANIFEST_VERSION, EXPORT_MANIFEST_VERSION_V1, EXPORT_MANIFEST_VERSION_V2,
+        SessionExportFormat,
+    },
     storage::{
-        Recording, ResponseChunk, SessionManager, SessionManagerError, Storage, WebSocketFrame,
+        FinalRecording, Recording, ResponseChunk, SessionManager, SessionManagerError, Storage,
+        WebSocketFrame,
     },
 };
 
@@ -79,12 +83,46 @@ struct ImportManifestEntry {
 }
 
 #[derive(Debug, Deserialize)]
+struct ImportChunk {
+    chunk_index: u32,
+    offset_ms: u64,
+    end: Option<usize>,
+    chunk_body: Option<Vec<u8>>,
+}
+
+fn import_chunks(mut chunks: Vec<ImportChunk>, body: &[u8]) -> Vec<ResponseChunk> {
+    chunks.sort_unstable_by_key(|chunk| chunk.chunk_index);
+    let mut result = Vec::with_capacity(chunks.len());
+    let mut start = 0;
+    for chunk in chunks {
+        let end = match (chunk.end, chunk.chunk_body) {
+            (Some(end), None) if (start..=body.len()).contains(&end) => end,
+            (None, Some(bytes)) if body[start..].starts_with(&bytes) => start + bytes.len(),
+            _ => return Vec::new(),
+        };
+        result.push(ResponseChunk {
+            chunk_index: chunk.chunk_index,
+            offset_ms: chunk.offset_ms,
+            end,
+        });
+        start = end;
+    }
+    if start == body.len() {
+        result
+    } else {
+        Vec::new()
+    }
+}
+
+#[derive(Debug, Deserialize)]
 struct ImportRecordingDocument {
     id: i64,
     #[serde(flatten)]
     recording: Recording,
     #[serde(default)]
-    response_chunks: Vec<ResponseChunk>,
+    query_norm: Option<String>,
+    #[serde(default)]
+    response_chunks: Vec<ImportChunk>,
     #[serde(default)]
     websocket_frames: Vec<WebSocketFrame>,
 }
@@ -99,8 +137,7 @@ struct ParsedImport {
 #[derive(Debug)]
 struct ParsedImportRecording {
     source: String,
-    recording: Recording,
-    response_chunks: Vec<ResponseChunk>,
+    recording: FinalRecording,
     websocket_frames: Vec<WebSocketFrame>,
 }
 
@@ -131,7 +168,7 @@ pub async fn import_session(
     for parsed_recording in parsed_import.recordings {
         let source = parsed_recording.source;
         let recording_id = storage
-            .insert_recording(parsed_recording.recording)
+            .insert_final(parsed_recording.recording)
             .await
             .map_err(|err| {
                 SessionImportError::Internal(format!(
@@ -151,20 +188,6 @@ pub async fn import_session(
             .is_some();
         if !recording_retained {
             continue;
-        }
-        if let Err(err) = storage
-            .insert_response_chunks(recording_id, parsed_recording.response_chunks)
-            .await
-        {
-            return Err(rollback_import_error(
-                &storage,
-                recording_id,
-                "response chunks",
-                &source,
-                &session_name,
-                err,
-            )
-            .await);
         }
         if let Err(err) = storage
             .insert_websocket_frames(recording_id, parsed_recording.websocket_frames)
@@ -239,13 +262,20 @@ fn parse_import_bundle(in_dir: &Path) -> Result<ParsedImport, SessionImportError
             &document.response_chunks,
             &document.websocket_frames,
         )?;
-        legacy_redaction::scrub_recording_for_legacy_redaction(&mut document.recording);
-        let response_chunks = document.response_chunks;
+        let response_chunks =
+            if legacy_redaction::scrub_recording_for_legacy_redaction(&mut document.recording) {
+                Vec::new()
+            } else {
+                import_chunks(document.response_chunks, &document.recording.response_body)
+            };
         let websocket_frames = document.websocket_frames;
         recordings.push(ParsedImportRecording {
             source: recording_path.to_string_lossy().into_owned(),
-            recording: document.recording,
-            response_chunks,
+            recording: FinalRecording::new(
+                document.recording,
+                response_chunks,
+                document.query_norm,
+            ),
             websocket_frames,
         });
     }
@@ -259,7 +289,7 @@ fn parse_import_bundle(in_dir: &Path) -> Result<ParsedImport, SessionImportError
 
 fn validate_unique_stream_indices(
     recording_path: &Path,
-    response_chunks: &[ResponseChunk],
+    response_chunks: &[ImportChunk],
     websocket_frames: &[WebSocketFrame],
 ) -> Result<(), SessionImportError> {
     let mut seen_chunk_indices = HashSet::new();
@@ -321,10 +351,10 @@ fn validate_manifest(
 ) -> Result<(), SessionImportError> {
     if !matches!(
         manifest.version,
-        EXPORT_MANIFEST_VERSION_V1 | EXPORT_MANIFEST_VERSION_V2
+        EXPORT_MANIFEST_VERSION_V1 | EXPORT_MANIFEST_VERSION_V2 | CURRENT_EXPORT_MANIFEST_VERSION
     ) {
         return Err(SessionImportError::InvalidRequest(format!(
-            "unsupported export manifest version `{}`; expected `1` or `2`",
+            "unsupported export manifest version `{}`; expected `1`, `2` or `3`",
             manifest.version,
         )));
     }
@@ -799,6 +829,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn v2_import_keeps_matching_timing_and_discards_stale_payloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = SessionManager::new(dir.path().to_owned());
+        manager.create_session("target").await.unwrap();
+        let storage = manager.open_session_storage("target").await.unwrap();
+        for (id, bytes) in [(1, b"ok"), (2, b"xx")] {
+            let bundle = dir.path().join(format!("bundle-{id}"));
+            write_json_import_bundle(
+                &bundle,
+                id,
+                recording_fixture("key", "/test?a=1", 1),
+                vec![],
+                vec![],
+            );
+            let path = bundle.join(format!("recordings/{id}.json"));
+            let mut document: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            document["response_chunks"] =
+                serde_json::json!([{"chunk_index":0, "offset_ms":17, "chunk_body":bytes}]);
+            fs::write(path, serde_json::to_vec(&document).unwrap()).unwrap();
+            import_session(
+                &manager,
+                SessionImportRequest {
+                    session_name: "target".into(),
+                    in_dir: bundle,
+                },
+            )
+            .await
+            .unwrap();
+            let (recording, norm) = storage
+                .get_recording_with_query_norm(id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(recording.response_body, b"ok");
+            assert_eq!(
+                norm,
+                crate::matching::normalized_query_fingerprint(Some("a=1"))
+            );
+        }
+        assert_eq!(
+            storage.get_response_chunks(1).await.unwrap(),
+            vec![ResponseChunk {
+                chunk_index: 0,
+                offset_ms: 17,
+                end: 2
+            }]
+        );
+        assert!(storage.get_response_chunks(2).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn import_session_rejects_duplicate_response_chunk_indices_without_side_effects() {
         let temp_dir = tempdir().expect("tempdir should be created");
         let manager = SessionManager::new(temp_dir.path().join("sessions"));
@@ -812,12 +894,12 @@ mod tests {
             ResponseChunk {
                 chunk_index: 0,
                 offset_ms: 0,
-                chunk_body: b"first".to_vec(),
+                end: 1,
             },
             ResponseChunk {
                 chunk_index: 0,
                 offset_ms: 5,
-                chunk_body: b"duplicate".to_vec(),
+                end: 2,
             },
         ];
         write_json_import_bundle(
@@ -975,7 +1057,7 @@ max_age_hours = 1
         let chunks = vec![ResponseChunk {
             chunk_index: 0,
             offset_ms: 0,
-            chunk_body: b"chunk".to_vec(),
+            end: 2,
         }];
         let frames = vec![WebSocketFrame {
             frame_index: 0,

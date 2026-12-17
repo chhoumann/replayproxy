@@ -1261,6 +1261,9 @@ path_prefix = "/api"
 upstream = "http://{upstream_addr}"
 mode = "passthrough-cache"
 
+[routes.streaming]
+preserve_timing = true
+
 [routes.transform]
 on_response = "{}"
 "#,
@@ -1329,7 +1332,11 @@ on_response = "{}"
         BINARY_HEADER_VALUE
     );
     let second_body = second_res.into_body().collect().await.unwrap().to_bytes();
-    assert_eq!(&second_body[..], b"scripted-response");
+    assert_eq!(
+        &second_body[..],
+        b"scripted-response",
+        "stream replay must use the on_response body"
+    );
 
     assert!(
         upstream_rx.recv().await.is_none(),
@@ -1449,6 +1456,7 @@ on_record = "{}"
     assert_eq!(captured.uri.path(), "/api/store");
     assert_eq!(captured.body.as_ref(), br#"{"live":true}"#);
 
+    proxy.shutdown().await;
     let db_path = storage_dir.join("default").join("recordings.db");
     let conn = Connection::open(db_path).unwrap();
     let (request_headers, response_status, response_headers, request_body, response_body): (
@@ -1490,8 +1498,18 @@ on_record = "{}"
     );
     assert_eq!(request_body.as_slice(), br#"{"stored":true}"#);
     assert_eq!(response_body.as_slice(), b"stored-response");
+    let chunks: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM recording_response_chunks",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        chunks, 0,
+        "on_record body replacement must discard upstream chunks"
+    );
 
-    proxy.shutdown().await;
     let _ = upstream_shutdown().await;
 }
 
@@ -1835,6 +1853,7 @@ active_session = "{session}"
     let second_captured = upstream_rx.recv().await.unwrap();
     assert_eq!(second_captured.uri.path(), "/fallback/record");
 
+    proxy.shutdown().await;
     let db_path = storage_dir.path().join(session).join("recordings.db");
     let conn = Connection::open(db_path).unwrap();
     let count: i64 = conn
@@ -1844,7 +1863,6 @@ active_session = "{session}"
 
     drop(sender);
     let _ = connection_task.await;
-    proxy.shutdown().await;
     let _ = upstream_shutdown().await;
 }
 
@@ -2982,12 +3000,13 @@ preserve_timing = false
     let captured = upstream_rx.recv().await.unwrap();
     assert_eq!(captured.uri.path(), "/api/stream");
 
+    record_proxy.shutdown().await;
     let db_path = storage_dir.join(session).join("recordings.db");
     let conn = Connection::open(db_path).unwrap();
     let mut stmt = conn
         .prepare(
             r#"
-            SELECT chunk_index, offset_ms, chunk_body
+            SELECT chunk_index, offset_ms, end_offset
             FROM recording_response_chunks
             ORDER BY chunk_index ASC
             "#,
@@ -2999,17 +3018,18 @@ preserve_timing = false
         recorded_chunks.push((
             row.get::<_, i64>(0).unwrap(),
             row.get::<_, i64>(1).unwrap(),
-            row.get::<_, Vec<u8>>(2).unwrap(),
+            usize::try_from(row.get::<_, i64>(2).unwrap()).unwrap(),
         ));
     }
     assert_eq!(recorded_chunks.len(), expected_chunks.len());
+    let mut end = 0;
     for (index, expected_chunk) in expected_chunks.iter().enumerate() {
-        let (stored_index, _, stored_body) = &recorded_chunks[index];
-        assert_eq!(*stored_index, i64::try_from(index).unwrap());
-        assert_eq!(stored_body.as_slice(), expected_chunk.as_ref());
+        end += expected_chunk.len();
+        let (stored_index, _, stored_end) = recorded_chunks[index];
+        assert_eq!(stored_index, i64::try_from(index).unwrap());
+        assert_eq!(stored_end, end);
     }
 
-    record_proxy.shutdown().await;
     let _ = upstream_shutdown().await;
 
     let replay_config_toml = format!(
@@ -3767,7 +3787,7 @@ body_oversize = "bypass-cache"
 }
 
 #[tokio::test]
-async fn oversized_response_body_returns_502_without_recording() {
+async fn oversized_response_body_streams_without_recording() {
     let (upstream_addr, mut upstream_rx, upstream_shutdown) = spawn_upstream().await;
 
     let storage_dir = tempfile::tempdir().unwrap();
@@ -3806,13 +3826,16 @@ mode = "record"
         .body(Full::new(Bytes::new()))
         .unwrap();
     let res = client.request(req).await.unwrap();
-    assert_eq!(res.status(), StatusCode::BAD_GATEWAY);
-    let body_bytes = res.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(
-        &body_bytes[..],
-        b"upstream response body exceeds configured proxy.max_body_bytes"
+        res.status(),
+        StatusCode::CREATED,
+        "capture overflow must not reject the response"
     );
-
+    assert_eq!(
+        res.into_body().collect().await.unwrap().to_bytes(),
+        "upstream-body"
+    );
+    proxy.shutdown().await;
     let _captured = upstream_rx.recv().await.unwrap();
 
     let db_path = storage_dir.path().join(session).join("recordings.db");
@@ -3822,14 +3845,13 @@ mode = "record"
         .unwrap();
     assert_eq!(count, 0);
 
-    proxy.shutdown().await;
     let join = upstream_shutdown();
     join.abort();
     let _ = join.await;
 }
 
 #[tokio::test]
-async fn record_mode_upstream_reset_returns_502_and_subsequent_requests_recover() {
+async fn record_mode_truncated_stream_is_not_recorded_and_subsequent_requests_recover() {
     let (upstream_addr, upstream_shutdown) = spawn_upstream_reset_then_success().await;
 
     let storage_dir = tempfile::tempdir().unwrap();
@@ -3867,13 +3889,10 @@ mode = "record"
         .body(Full::new(Bytes::from_static(b"trigger-reset")))
         .unwrap();
     let first_res = client.request(first_req).await.unwrap();
-    assert_eq!(first_res.status(), StatusCode::BAD_GATEWAY);
-    let first_body = first_res.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(first_res.status(), StatusCode::OK);
     assert!(
-        first_body.as_ref() == b"upstream request failed"
-            || first_body.as_ref() == b"failed to read upstream response body",
-        "unexpected upstream reset body: {:?}",
-        String::from_utf8_lossy(&first_body)
+        first_res.into_body().collect().await.is_err(),
+        "truncated stream appeared complete"
     );
 
     let second_uri: Uri = format!("http://{}/api/healthy-second", proxy.listen_addr)
@@ -3889,14 +3908,21 @@ mode = "record"
     let second_body = second_res.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(&second_body[..], b"upstream-body");
 
+    proxy.shutdown().await;
     let db_path = storage_dir.path().join(session).join("recordings.db");
     let conn = Connection::open(db_path).unwrap();
     let count: i64 = conn
         .query_row("SELECT COUNT(*) FROM recordings;", [], |row| row.get(0))
         .unwrap();
     assert_eq!(count, 1);
+    let uri: String = conn
+        .query_row("SELECT request_uri FROM recordings", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(
+        uri, "/api/healthy-second",
+        "partial upstream stream reached storage"
+    );
 
-    proxy.shutdown().await;
     let join = upstream_shutdown();
     join.abort();
     let _ = join.await;
@@ -4048,6 +4074,7 @@ body_oversize = "bypass-cache"
 
     let _captured = upstream_rx.recv().await.unwrap();
 
+    proxy.shutdown().await;
     let db_path = storage_dir.path().join(session).join("recordings.db");
     let conn = Connection::open(db_path).unwrap();
     let count: i64 = conn
@@ -4055,7 +4082,6 @@ body_oversize = "bypass-cache"
         .unwrap();
     assert_eq!(count, 0);
 
-    proxy.shutdown().await;
     let _ = upstream_shutdown().await;
 }
 
@@ -4111,6 +4137,7 @@ body_oversize = "bypass-cache"
 
     let _captured = upstream_rx.recv().await.unwrap();
 
+    proxy.shutdown().await;
     let db_path = storage_dir.path().join(session).join("recordings.db");
     let conn = Connection::open(db_path).unwrap();
     let count: i64 = conn
@@ -4118,7 +4145,6 @@ body_oversize = "bypass-cache"
         .unwrap();
     assert_eq!(count, 0);
 
-    proxy.shutdown().await;
     let _ = upstream_shutdown().await;
 }
 
@@ -4412,12 +4438,13 @@ mode = "record"
     let captured = upstream_rx.recv().await.unwrap();
     assert_eq!(captured.uri.path(), "/api/stream");
 
+    proxy.shutdown().await;
     let db_path = storage_dir.path().join(session).join("recordings.db");
     let conn = Connection::open(db_path).unwrap();
     let mut stmt = conn
         .prepare(
             r#"
-            SELECT chunk_index, offset_ms, chunk_body
+            SELECT chunk_index, offset_ms, end_offset
             FROM recording_response_chunks
             ORDER BY chunk_index ASC
             "#,
@@ -4429,21 +4456,22 @@ mode = "record"
         actual_chunks.push((
             row.get::<_, i64>(0).unwrap(),
             row.get::<_, i64>(1).unwrap(),
-            row.get::<_, Vec<u8>>(2).unwrap(),
+            usize::try_from(row.get::<_, i64>(2).unwrap()).unwrap(),
         ));
     }
 
     assert_eq!(actual_chunks.len(), expected_chunks.len());
+    let mut end = 0;
     for (index, expected_chunk) in expected_chunks.iter().enumerate() {
-        let (stored_index, _, stored_body) = &actual_chunks[index];
-        assert_eq!(*stored_index, i64::try_from(index).unwrap());
-        assert_eq!(stored_body.as_slice(), expected_chunk.as_ref());
+        end += expected_chunk.len();
+        let (stored_index, _, stored_end) = actual_chunks[index];
+        assert_eq!(stored_index, i64::try_from(index).unwrap());
+        assert_eq!(stored_end, end);
     }
     for offsets in actual_chunks.windows(2) {
         assert!(offsets[0].1 <= offsets[1].1);
     }
 
-    proxy.shutdown().await;
     let _ = upstream_shutdown().await;
 }
 
@@ -6543,7 +6571,7 @@ active_session = "{session_name}"
     fs::create_dir_all(&bad_manifest_dir).unwrap();
     fs::write(
         bad_manifest_dir.join("index.json"),
-        br#"{"version":3,"session":"default","format":"json","exported_at_unix_ms":0,"recordings":[]}"#,
+        br#"{"version":4,"session":"default","format":"json","exported_at_unix_ms":0,"recordings":[]}"#,
     )
     .unwrap();
     let bad_import_payload = serde_json::json!({
@@ -6912,6 +6940,7 @@ mode = "record"
     let _ = res.into_body().collect().await.unwrap().to_bytes();
     let _captured = upstream_rx.recv().await.unwrap();
 
+    proxy.shutdown().await;
     let default_db_path = storage_dir.path().join("default").join("recordings.db");
     let default_conn = Connection::open(default_db_path).unwrap();
     let default_count: i64 = default_conn
@@ -6926,7 +6955,6 @@ mode = "record"
         .unwrap();
     assert_eq!(staging_count, 1);
 
-    proxy.shutdown().await;
     let _ = upstream_shutdown().await;
 }
 
@@ -7590,6 +7618,7 @@ mode = "record"
     assert_eq!(captured.uri.query(), Some("x=1"));
     assert_eq!(&captured.body[..], b"client-body");
 
+    proxy.shutdown().await;
     let db_path = storage_dir.path().join(session).join("recordings.db");
     let conn = Connection::open(db_path).unwrap();
     let count: i64 = conn
@@ -7597,7 +7626,6 @@ mode = "record"
         .unwrap();
     assert_eq!(count, 1);
 
-    proxy.shutdown().await;
     let _ = upstream_shutdown().await;
 }
 
@@ -7663,6 +7691,7 @@ body_json = ["$.auth.token", "$.messages[*].content"]
     );
     assert_eq!(captured.body.as_ref(), request_body);
 
+    proxy.shutdown().await;
     let db_path = storage_dir.path().join(session).join("recordings.db");
     let conn = Connection::open(db_path).unwrap();
     let (stored_match_key, request_headers_json, response_headers_json, stored_request_body): (
@@ -7751,7 +7780,6 @@ body_json = ["$.auth.token", "$.messages[*].content"]
     assert_ne!(expected_match_key, redacted_match_key);
     assert_ne!(expected_match_key, redacted_body_match_key);
 
-    proxy.shutdown().await;
     let _ = upstream_shutdown().await;
 }
 
@@ -7883,6 +7911,18 @@ query_params = ["token", "api_key"]
         "exported_uri={exported_uri}"
     );
 
+    let session = "imported";
+    session_manager.create_session(session).await.unwrap();
+    replayproxy::session_import::import_session(
+        &session_manager,
+        replayproxy::session_import::SessionImportRequest {
+            session_name: session.to_owned(),
+            in_dir: storage_dir.path().join("export"),
+        },
+    )
+    .await
+    .unwrap();
+
     let replay_config_toml = format!(
         r#"
 [proxy]
@@ -7921,7 +7961,11 @@ query_params = ["token", "api_key"]
         .body(Full::new(Bytes::new()))
         .unwrap();
     let res = client.request(req).await.unwrap();
-    assert_eq!(res.status(), StatusCode::CREATED);
+    assert_eq!(
+        res.status(),
+        StatusCode::CREATED,
+        "import must preserve pre-redaction subset query fingerprints"
+    );
     let body_bytes = res.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(&body_bytes[..], b"upstream-body");
 
@@ -7996,6 +8040,7 @@ path_prefix = "/api/inherited"
     let captured = upstream_rx.recv().await.unwrap();
     assert_eq!(captured.uri.path(), "/api/inherited");
 
+    proxy.shutdown().await;
     let db_path = storage_dir.path().join(session).join("recordings.db");
     let conn = Connection::open(db_path).unwrap();
     let (request_headers_json, response_headers_json, request_body): (String, String, Vec<u8>) =
@@ -8032,7 +8077,6 @@ path_prefix = "/api/inherited"
         Some("<GLOBAL-MASK>")
     );
 
-    proxy.shutdown().await;
     let _ = upstream_shutdown().await;
 }
 
@@ -8095,6 +8139,7 @@ body_json = ["$.usage.prompt_tokens", "$.choices[*].message.content"]
     let captured = upstream_rx.recv().await.unwrap();
     assert_eq!(captured.uri.path(), "/api/response-redaction");
 
+    proxy.shutdown().await;
     let db_path = storage_dir.path().join(session).join("recordings.db");
     let conn = Connection::open(db_path).unwrap();
     let stored_response_body: Vec<u8> = conn
@@ -8140,44 +8185,18 @@ body_json = ["$.usage.prompt_tokens", "$.choices[*].message.content"]
             .and_then(Value::as_str),
         Some("trace-abc")
     );
-    let mut stmt = conn
-        .prepare(
-            r#"
-            SELECT chunk_index, offset_ms, chunk_body
-            FROM recording_response_chunks
-            ORDER BY chunk_index ASC
-            "#,
+    let chunks: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM recording_response_chunks",
+            [],
+            |row| row.get(0),
         )
         .unwrap();
-    let mut rows = stmt.query([]).unwrap();
-    let mut stored_chunks = Vec::new();
-    while let Some(row) = rows.next().unwrap() {
-        stored_chunks.push((
-            row.get::<_, i64>(0).unwrap(),
-            row.get::<_, i64>(1).unwrap(),
-            row.get::<_, Vec<u8>>(2).unwrap(),
-        ));
-    }
+    assert_eq!(
+        chunks, 0,
+        "redaction must invalidate stale chunk boundaries"
+    );
 
-    assert!(stored_chunks.len() > 1);
-    assert_eq!(stored_chunks.len(), expected_chunks.len());
-    for (index, (stored_index, _, _)) in stored_chunks.iter().enumerate() {
-        assert_eq!(*stored_index, i64::try_from(index).unwrap());
-    }
-    for offsets in stored_chunks.windows(2) {
-        assert!(offsets[0].1 <= offsets[1].1);
-    }
-
-    let reconstructed_chunks = stored_chunks
-        .iter()
-        .flat_map(|(_, _, chunk_body)| chunk_body.iter().copied())
-        .collect::<Vec<_>>();
-    assert_eq!(reconstructed_chunks, stored_response_body);
-    let reconstructed_text = String::from_utf8_lossy(&reconstructed_chunks);
-    assert!(!reconstructed_text.contains("top-secret-1"));
-    assert!(!reconstructed_text.contains("top-secret-2"));
-
-    proxy.shutdown().await;
     let _ = upstream_shutdown().await;
 }
 
@@ -8238,6 +8257,7 @@ mode = "record"
     );
     assert_eq!(captured.body.as_ref(), request_body);
 
+    proxy.shutdown().await;
     let db_path = storage_dir.path().join(session).join("recordings.db");
     let conn = Connection::open(db_path).unwrap();
     let (request_headers_json, response_headers_json, stored_request_body): (
@@ -8285,7 +8305,6 @@ mode = "record"
         Some("ok")
     );
 
-    proxy.shutdown().await;
     let _ = upstream_shutdown().await;
 }
 
@@ -10200,25 +10219,24 @@ async fn seed_streaming_replay_recording(storage_root: &std::path::Path, session
         response_body,
         created_at_unix_ms: Recording::now_unix_ms().unwrap(),
     };
-    let recording_id = storage.insert_recording(recording).await.unwrap();
     storage
-        .insert_response_chunks(
-            recording_id,
+        .insert_recording_with_chunks(
+            recording,
             vec![
                 ResponseChunk {
                     chunk_index: 0,
                     offset_ms: 0,
-                    chunk_body: b"data: first\n\n".to_vec(),
+                    end: 13,
                 },
                 ResponseChunk {
                     chunk_index: 1,
                     offset_ms: 120,
-                    chunk_body: b"data: second\n\n".to_vec(),
+                    end: 27,
                 },
                 ResponseChunk {
                     chunk_index: 2,
                     offset_ms: 240,
-                    chunk_body: b"data: done\n\n".to_vec(),
+                    end: 39,
                 },
             ],
         )
@@ -10354,6 +10372,100 @@ fn json_bytes(value: &Value) -> Vec<u8> {
         .collect()
 }
 
+#[tokio::test]
+async fn record_stream_delivers_first_event_before_upstream_finishes() {
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = upstream.local_addr().unwrap();
+    let (release, wait) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = upstream.accept().await.unwrap();
+        read_http_response_head(&mut socket).await;
+        socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n9\r\ndata: a\n\n\r\n").await.unwrap();
+        wait.await.unwrap();
+        socket
+            .write_all(b"9\r\ndata: b\n\n\r\n0\r\n\r\n")
+            .await
+            .unwrap();
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let config = |mode| {
+        replayproxy::config::Config::from_toml_str(&format!(
+            r#"
+[proxy]
+listen = "127.0.0.1:0"
+[storage]
+path = "{}"
+active_session = "default"
+[[routes]]
+path_prefix = "/"
+upstream = "http://{addr}"
+mode = "{mode}"
+[routes.streaming]
+preserve_timing = true
+"#,
+            dir.path().display()
+        ))
+        .unwrap()
+    };
+    let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build_http();
+    let proxy = replayproxy::proxy::serve(&config("record")).await.unwrap();
+    let mut body = timeout(Duration::from_secs(5), async {
+        let mut body = client
+            .get(
+                format!("http://{}/events", proxy.listen_addr)
+                    .parse()
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .into_body();
+        assert_eq!(
+            body.frame().await.unwrap().unwrap().into_data().unwrap(),
+            "data: a\n\n"
+        );
+        body
+    })
+    .await
+    .expect("record mode buffered the first event behind the blocked second event");
+    // Hold the writer across EOF. Delivery must finish while SQLite is blocked.
+    let writer = Connection::open(dir.path().join("default/recordings.db")).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+    release.send(()).unwrap();
+    timeout(Duration::from_secs(2), async {
+        assert_eq!(
+            body.frame().await.unwrap().unwrap().into_data().unwrap(),
+            "data: b\n\n"
+        );
+        assert!(body.frame().await.is_none());
+    })
+    .await
+    .expect("event delivery waited for SQLite");
+    let mut drain = std::pin::pin!(proxy.shutdown());
+    assert!(
+        timeout(Duration::from_millis(100), &mut drain)
+            .await
+            .is_err(),
+        "shutdown returned while the completed recording was waiting for SQLite"
+    );
+    writer.execute_batch("COMMIT").unwrap();
+    drain.await;
+    server.await.unwrap();
+    let proxy = replayproxy::proxy::serve(&config("replay")).await.unwrap();
+    let res = client
+        .get(
+            format!("http://{}/events", proxy.listen_addr)
+                .parse()
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        res.into_body().collect().await.unwrap().to_bytes(),
+        "data: a\n\ndata: b\n\n"
+    );
+    proxy.shutdown().await;
+}
+
 #[test]
 fn concurrent_admin_mode_switches_preserve_forward_on_miss() {
     // A lock cycle can block the runtime itself, including its timer driver.
@@ -10435,4 +10547,126 @@ cache_miss = "forward"
     );
     proxy.shutdown().await;
     shutdown().await.unwrap();
+}
+
+#[cfg(feature = "scripting")]
+#[tokio::test]
+async fn stream_hooks_and_export_never_replay_unscrubbed_chunks() {
+    let (addr, _requests, shutdown) =
+        spawn_upstream_with_response_chunks(vec![Bytes::from_static(b"raw-secret")]).await;
+    let dir = tempfile::tempdir().unwrap();
+    let response = dir.path().join("response.lua");
+    let record = dir.path().join("record.lua");
+    fs::write(
+        &response,
+        r#"function transform(r) r.body = "live-secret" return r end"#,
+    )
+    .unwrap();
+    fs::write(
+        &record,
+        r#"function transform(r) r.request.url = "/secret?token=hidden" r.response.body = '{"token":"export-secret"}' return r end"#,
+    )
+    .unwrap();
+    let config = |mode, session| {
+        replayproxy::config::Config::from_toml_str(&format!(
+            r#"
+[proxy]
+listen = "127.0.0.1:0"
+[storage]
+path = "{}"
+active_session = "{session}"
+[[routes]]
+path_prefix = "/"
+upstream = "http://{addr}"
+mode = "{mode}"
+[routes.match]
+query = "subset"
+[routes.streaming]
+preserve_timing = true
+[routes.transform]
+on_response = "{}"
+on_record = "{}"
+"#,
+            dir.path().display(),
+            response.display(),
+            record.display()
+        ))
+        .unwrap()
+    };
+    let request = |mode, session| async move {
+        let client: Client<_, Full<Bytes>> = Client::builder(TokioExecutor::new()).build_http();
+        let proxy = replayproxy::proxy::serve(&config(mode, session))
+            .await
+            .unwrap();
+        let res = client
+            .get(
+                format!("http://{}/secret?token=query-secret", proxy.listen_addr)
+                    .parse()
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = res.into_body().collect().await.unwrap().to_bytes();
+        proxy.shutdown().await;
+        body
+    };
+    assert_eq!(request("record", "source").await, "live-secret");
+    shutdown().await.unwrap();
+    let conn = Connection::open(dir.path().join("source/recordings.db")).unwrap();
+    let stored: Vec<u8> = conn
+        .query_row("SELECT response_body FROM recordings", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(stored, br#"{"token":"export-secret"}"#);
+    let chunks: i64 = conn
+        .query_row(
+            "SELECT count(*) FROM recording_response_chunks",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        chunks, 0,
+        "mutated response retained unsanitized upstream chunks"
+    );
+    assert_eq!(
+        request("replay", "source").await,
+        stored,
+        "on_record URL scrubbing must preserve subset replay and the stored body"
+    );
+    let manager = SessionManager::new(dir.path().to_owned());
+    let out = dir.path().join("export");
+    replayproxy::session_export::export_session(
+        &manager,
+        replayproxy::session_export::SessionExportRequest {
+            session_name: "source".into(),
+            out_dir: Some(out.clone()),
+            format: replayproxy::session_export::SessionExportFormat::Json,
+        },
+    )
+    .await
+    .unwrap();
+    let path = fs::read_dir(out.join("recordings"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let doc: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    assert!(doc.get("response_chunks").is_none());
+    let clean = br#"{"token":"[REDACTED]"}"#;
+    assert_eq!(
+        serde_json::from_value::<Vec<u8>>(doc["response_body"].clone()).unwrap(),
+        clean
+    );
+    manager.create_session("clean").await.unwrap();
+    replayproxy::session_import::import_session(
+        &manager,
+        replayproxy::session_import::SessionImportRequest {
+            session_name: "clean".into(),
+            in_dir: out,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(request("replay", "clean").await.as_ref(), clean);
 }

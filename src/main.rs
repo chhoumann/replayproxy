@@ -1828,29 +1828,25 @@ active_session = "{active_session}"
         ];
         recording.response_trailers = expected_trailers.clone();
         recording.response_body = b"data: first\n\ndata: second\n\ndata: done\n\n".to_vec();
-        let recording_id = default_storage
-            .insert_recording(recording)
-            .await
-            .expect("insert should succeed");
         let expected_chunks = vec![
             ResponseChunk {
                 chunk_index: 0,
                 offset_ms: 0,
-                chunk_body: b"data: first\n\n".to_vec(),
+                end: 13,
             },
             ResponseChunk {
                 chunk_index: 1,
                 offset_ms: 120,
-                chunk_body: b"data: second\n\n".to_vec(),
+                end: 27,
             },
             ResponseChunk {
                 chunk_index: 2,
                 offset_ms: 260,
-                chunk_body: b"data: done\n\n".to_vec(),
+                end: 39,
             },
         ];
-        default_storage
-            .insert_response_chunks(recording_id, expected_chunks.clone())
+        let recording_id = default_storage
+            .insert_recording_with_chunks(recording, expected_chunks.clone())
             .await
             .expect("response chunks should insert");
         let expected_websocket_frames = vec![
@@ -3264,8 +3260,13 @@ mode = "record"
             ("content-type".to_owned(), b"application/json".to_vec()),
         ];
         recording.response_body = br#"{"api_key":"secret-key","safe":"ok"}"#.to_vec();
+        let chunks = vec![ResponseChunk {
+            chunk_index: 0,
+            offset_ms: 0,
+            end: recording.response_body.len(),
+        }];
         storage
-            .insert_recording(recording)
+            .insert_recording_with_chunks(recording, chunks)
             .await
             .expect("insert should succeed");
 

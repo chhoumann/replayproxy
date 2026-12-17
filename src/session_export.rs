@@ -17,7 +17,7 @@ use crate::{
 const EXPORT_LIST_PAGE_SIZE: usize = 256;
 pub const EXPORT_MANIFEST_VERSION_V1: u32 = 1;
 pub const EXPORT_MANIFEST_VERSION_V2: u32 = 2;
-pub const CURRENT_EXPORT_MANIFEST_VERSION: u32 = EXPORT_MANIFEST_VERSION_V2;
+pub const CURRENT_EXPORT_MANIFEST_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
@@ -117,6 +117,7 @@ impl From<SessionManagerError> for SessionExportError {
 struct ExportRecording {
     id: i64,
     recording: Recording,
+    query_norm: String,
     response_chunks: Vec<ResponseChunk>,
     websocket_frames: Vec<WebSocketFrame>,
 }
@@ -145,6 +146,7 @@ struct ExportRecordingDocument {
     id: i64,
     #[serde(flatten)]
     recording: Recording,
+    query_norm: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     response_chunks: Vec<ResponseChunk>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -254,6 +256,7 @@ fn write_export(
         let ExportRecording {
             id,
             recording,
+            query_norm,
             response_chunks,
             websocket_frames,
         } = export_recording;
@@ -275,6 +278,7 @@ fn write_export(
         let document = ExportRecordingDocument {
             id,
             recording,
+            query_norm,
             response_chunks,
             websocket_frames,
         };
@@ -351,8 +355,8 @@ async fn collect_recordings_for_export(
 
     let mut recordings = Vec::with_capacity(summaries.len());
     for summary in summaries {
-        let recording = storage
-            .get_recording_by_id(summary.id)
+        let (mut recording, query_norm) = storage
+            .get_recording_with_query_norm(summary.id)
             .await
             .map_err(|err| {
                 SessionExportError::Internal(format!(
@@ -366,17 +370,17 @@ async fn collect_recordings_for_export(
                     summary.id
                 ))
             })?;
-        let mut recording = recording;
-        legacy_redaction::scrub_recording_for_legacy_redaction(&mut recording);
-        let response_chunks = storage
-            .get_response_chunks(summary.id)
-            .await
-            .map_err(|err| {
+        let body_changed = legacy_redaction::scrub_recording_for_legacy_redaction(&mut recording);
+        let response_chunks = if body_changed {
+            Vec::new()
+        } else {
+            storage.get_response_chunks(summary.id).await.map_err(|err| {
                 SessionExportError::Internal(format!(
                     "read response chunks for recording `{}` from session `{session_name}`: {err}",
                     summary.id
                 ))
-            })?;
+            })?
+        };
         let websocket_frames = storage
             .get_websocket_frames(summary.id)
             .await
@@ -389,6 +393,7 @@ async fn collect_recordings_for_export(
         recordings.push(ExportRecording {
             id: summary.id,
             recording,
+            query_norm: crate::matching::normalize_stored_query_norm_to_fingerprint(&query_norm),
             response_chunks,
             websocket_frames,
         });

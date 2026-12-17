@@ -1,4 +1,4 @@
-# Session Export Format (v2)
+# Session Export Format (v3)
 
 This document defines the stable on-disk export format used by:
 
@@ -42,7 +42,7 @@ Notes:
 ## Manifest Schema (`index.json` / `index.yaml`)
 
 Required top-level fields:
-- `version` (`number`): manifest version. Current value is `2`.
+- `version` (`number`): manifest version. Current value is `3`.
 - `session` (`string`): exported session name.
 - `format` (`string`): serialization format (`"json"` or `"yaml"`).
 - `exported_at_unix_ms` (`number`): export timestamp in Unix milliseconds.
@@ -60,7 +60,7 @@ Example (JSON, abridged):
 
 ```json
 {
-  "version": 2,
+  "version": 3,
   "session": "default",
   "format": "json",
   "exported_at_unix_ms": 1767066000123,
@@ -84,6 +84,7 @@ Each recording file is an object with required fields:
 - `match_key`
 - `request_method`
 - `request_uri`
+- `query_norm` contains the pre-redaction query parameter fingerprints used by subset matching.
 - `request_headers`
 - `request_body`
 - `response_status`
@@ -100,7 +101,7 @@ Optional fields:
 - `response_chunks` (`array`): streaming replay metadata. Present when the source recording has stored response chunks.
   - `chunk_index` (`number`): zero-based chunk order.
   - `offset_ms` (`number`): elapsed milliseconds from stream start.
-  - `chunk_body` (`bytes`): response bytes for the chunk.
+  - `end` is the exclusive byte offset in `response_body`. Each chunk starts at the preceding end offset, starting with zero.
 - `websocket_frames` (`array`): websocket replay transcript metadata. Present when the source recording has stored websocket frames.
   - `frame_index` (`number`): zero-based frame order.
   - `offset_ms` (`number`): elapsed milliseconds from websocket session start.
@@ -108,13 +109,14 @@ Optional fields:
   - `message_type` (`string`): `"text"` or `"binary"`.
   - `payload` (`bytes`): websocket frame payload.
 
-When `response_chunks` is missing or empty, replay falls back to non-stream chunked-body reconstruction.
+If a hook or redaction changes the body, the original chunk boundaries are discarded. Without boundaries, replay sends the complete stored body.
 When `websocket_frames` is missing or empty, websocket replay has no transcript frames to serve.
 
 ## Versioning And Compatibility
 
-- Export currently writes manifest `version: 2`.
-- Import accepts both `version: 1` and `version: 2`.
+- Export writes version 3. Import accepts versions 1 through 3.
+- When `query_norm` is missing, import derives it from the exported URI. Redacted query values in older bundles cannot be recovered.
+- Import converts legacy `chunk_body` values to offsets only when the concatenated bytes exactly match the stored response.
 - `version: 1` bundles do not include `response_chunks` or `websocket_frames`.
 - `version: 2` bundles may include optional `response_trailers`, `response_chunks`, and `websocket_frames` per recording.
 

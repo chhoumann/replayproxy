@@ -1,3 +1,6 @@
+mod recording;
+
+use recording::{Capture, RecordingDraft, RecordingTeeBody};
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, VecDeque},
@@ -18,6 +21,7 @@ use std::{
     task::{Context, Poll},
     time::{Duration, Instant},
 };
+use tokio_util::task::TaskTracker;
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use http_body_util::{BodyExt as _, Full, combinators::BoxBody};
@@ -71,9 +75,9 @@ use crate::{
     session_export::{self, SessionExportError, SessionExportFormat, SessionExportRequest},
     session_import::{self, SessionImportError, SessionImportRequest},
     storage::{
-        Recording, RecordingSearch, RecordingSummary, ResponseChunk, SessionManager,
-        SessionManagerError, Storage, StoredRecording, WebSocketFrame, WebSocketFrameDirection,
-        WebSocketMessageType,
+        FinalRecording, Recording, RecordingSearch, RecordingSummary, ResponseChunk,
+        SessionManager, SessionManagerError, Storage, StoredRecording, WebSocketFrame,
+        WebSocketFrameDirection, WebSocketMessageType,
     },
 };
 
@@ -279,6 +283,8 @@ pub async fn serve(config: &Config) -> anyhow::Result<ProxyHandle> {
         // A relay holds its receiver through the final SQLite write, even on peer close.
         state.websocket_shutdown.send_replace(true);
         state.websocket_shutdown.closed().await;
+        state.commits.close();
+        state.commits.wait().await;
     });
 
     let (admin_shutdown_tx, admin_join) = if let Some(admin_listener) = admin_listener {
@@ -2200,6 +2206,7 @@ fn absolute_watch_path(path: &std::path::Path) -> PathBuf {
 
 #[derive(Debug)]
 struct ProxyState {
+    commits: TaskTracker,
     websocket_shutdown: watch::Sender<bool>,
     runtime_config: SharedRuntime,
     client: HttpClient,
@@ -2229,6 +2236,7 @@ impl ProxyState {
         record_rate_limiters: Arc<RecordRateLimiterRegistry>,
     ) -> Self {
         Self {
+            commits: TaskTracker::new(),
             websocket_shutdown: watch::Sender::new(false),
             runtime_config,
             client,
@@ -2439,7 +2447,7 @@ async fn read_response_body_with_chunks_with_limit(
         chunks.push(ResponseChunk {
             chunk_index,
             offset_ms,
-            chunk_body: data.to_vec(),
+            end: buffered_len,
         });
         buffered.push(data);
         if buffered_len > max_body_bytes {
@@ -2509,6 +2517,8 @@ impl hyper::body::Body for PrefixedIncomingBody {
 }
 
 struct ReplayChunkBody {
+    body: Bytes,
+    start: usize,
     chunks: VecDeque<ResponseChunk>,
     preserve_timing: bool,
     started_at: TokioInstant,
@@ -2517,8 +2527,10 @@ struct ReplayChunkBody {
 }
 
 impl ReplayChunkBody {
-    fn new(chunks: Vec<ResponseChunk>, preserve_timing: bool) -> Self {
+    fn new(body: Bytes, chunks: Vec<ResponseChunk>, preserve_timing: bool) -> Self {
         Self {
+            body,
+            start: 0,
             chunks: chunks.into(),
             preserve_timing,
             started_at: TokioInstant::now(),
@@ -2568,7 +2580,9 @@ impl hyper::body::Body for ReplayChunkBody {
             .pending_chunk
             .take()
             .expect("pending chunk must exist after readiness checks");
-        Poll::Ready(Some(Ok(Frame::data(Bytes::from(chunk.chunk_body)))))
+        let data = this.body.slice(this.start..chunk.end);
+        this.start = chunk.end;
+        Poll::Ready(Some(Ok(Frame::data(data))))
     }
 }
 
@@ -2604,10 +2618,6 @@ fn boxed_incoming(body: Incoming) -> ProxyBody {
 
 fn boxed_prefetched_incoming(prefetched: Vec<Bytes>, body: Incoming) -> ProxyBody {
     PrefixedIncomingBody::new(prefetched, body).boxed()
-}
-
-fn boxed_replay_chunks(chunks: Vec<ResponseChunk>, preserve_timing: bool) -> ProxyBody {
-    ReplayChunkBody::new(chunks, preserve_timing).boxed()
 }
 
 fn route_match_config_with_body_json(
@@ -3065,8 +3075,7 @@ async fn handle_proxy_request(
                         .status
                         .cache_misses_total
                         .fetch_add(1, Ordering::Relaxed);
-                    if route.cache_miss == CacheMissPolicy::Error
-                    {
+                    if route.cache_miss == CacheMissPolicy::Error {
                         respond!(
                             None,
                             replay_miss_response(
@@ -3191,7 +3200,7 @@ async fn handle_proxy_request(
                         }
                     };
 
-                    let mut recording = Recording {
+                    let recording = Recording {
                         match_key: pending_websocket_recording.match_key,
                         request_method: pending_websocket_recording.request_method,
                         request_uri: pending_websocket_recording.request_uri,
@@ -3203,28 +3212,11 @@ async fn handle_proxy_request(
                         response_body: Vec::new(),
                         created_at_unix_ms,
                     };
-                    let request_query_norm =
-                        normalized_query_from_request_uri(recording.request_uri.as_str());
-                    recording.request_uri = redact_recording_request_uri(
-                        recording.request_uri.as_str(),
-                        route.redact.as_ref(),
-                    );
-                    recording.request_headers =
-                        redact_recording_headers(recording.request_headers, route.redact.as_ref());
-                    recording.response_headers =
-                        redact_recording_headers(recording.response_headers, route.redact.as_ref());
-                    recording.request_body = redact_recording_body_json(
-                        recording.request_body.as_slice(),
-                        route.redact.as_ref(),
-                    );
-                    recording.response_body = redact_recording_body_json(
-                        recording.response_body.as_slice(),
-                        route.redact.as_ref(),
-                    );
-
+                    let finalized = FinalRecording::new(recording, Vec::new(), None)
+                        .redact(route.redact.as_ref());
                     match pending_websocket_recording
                         .storage
-                        .insert_recording_with_query_norm(recording, Some(request_query_norm))
+                        .insert_final(finalized)
                         .await
                     {
                         Ok(recording_id) => {
@@ -3656,8 +3648,7 @@ async fn handle_proxy_request(
                         .status
                         .cache_misses_total
                         .fetch_add(1, Ordering::Relaxed);
-                    if route.cache_miss == CacheMissPolicy::Error
-                    {
+                    if route.cache_miss == CacheMissPolicy::Error {
                         respond!(
                             None,
                             replay_miss_response(&route, &active_session_name, match_key,)
@@ -3717,11 +3708,45 @@ async fn handle_proxy_request(
         }
     }
 
-    let record_request_headers = should_record.then(|| header_map_to_vec(&parts.headers));
-    let record_request_uri = should_record.then(|| request_uri_for_recording(&parts.uri));
-    let record_request_method = should_record.then(|| parts.method.to_string());
-    let record_match_key = should_record.then(|| match_key.unwrap_or_default());
-    let record_request_body = should_record.then(|| body_bytes.to_vec());
+    #[cfg(not(feature = "scripting"))]
+    if should_record && route.transform.on_record.is_some() {
+        respond!(
+            None,
+            proxy_simple_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "on_record script configured but this replayproxy build does not include scripting support"
+            )
+        );
+    }
+
+    let capture = active_storage.filter(|_| should_record).map(|storage| {
+        let request_headers = header_map_to_vec(&parts.headers);
+        let request_uri = request_uri_for_recording(&parts.uri);
+        let request_method = parts.method.to_string();
+        let request_body = body_bytes.to_vec();
+        let route = Arc::clone(&route);
+        let status = Arc::clone(&state.status);
+        move |parts: &hyper::http::response::Parts| Capture {
+            storage,
+            route,
+            status,
+            draft: RecordingDraft {
+                recording: Recording {
+                    match_key: match_key.expect("recording requires a match key"),
+                    request_method,
+                    request_uri,
+                    request_headers,
+                    request_body,
+                    response_status: parts.status.as_u16(),
+                    response_headers: header_map_to_vec(&parts.headers),
+                    response_trailers: Vec::new(),
+                    response_body: Vec::new(),
+                    created_at_unix_ms: 0,
+                },
+                chunks: Vec::new(),
+            },
+        }
+    });
 
     if let Err(err) = maybe_wait_for_record_rate_limit(state.as_ref(), &route, &upstream_uri).await
     {
@@ -3759,12 +3784,6 @@ async fn handle_proxy_request(
     let (mut parts, body) = upstream_res.into_parts();
     strip_hop_by_hop_headers(&mut parts.headers);
     let has_on_response_transform = route.transform.on_response.is_some();
-    let should_buffer_response = should_record || has_on_response_transform;
-    let skip_oversize_response_transform = has_on_response_transform
-        && route.transform.oversize_behavior == TransformOversizeBehavior::Skip;
-    let allow_response_oversize_bypass_cache = route.body_oversize
-        == BodyOversizePolicy::BypassCache
-        && (!has_on_response_transform || skip_oversize_response_transform);
 
     #[cfg(not(feature = "scripting"))]
     if route.transform.on_response.is_some() {
@@ -3781,13 +3800,19 @@ async fn handle_proxy_request(
         );
     }
 
-    if !should_buffer_response {
-        respond!(
-            Some(upstream_latency),
-            Response::from_parts(parts, boxed_incoming(body))
-        );
+    if !has_on_response_transform {
+        let body = match capture {
+            Some(capture) => {
+                RecordingTeeBody::wrap(body, capture(&parts), max_body_bytes, &state.commits)
+            }
+            None => boxed_incoming(body),
+        };
+        respond!(Some(upstream_latency), Response::from_parts(parts, body));
     }
 
+    let allow_response_oversize_bypass_cache = route.body_oversize
+        == BodyOversizePolicy::BypassCache
+        && route.transform.oversize_behavior == TransformOversizeBehavior::Skip;
     let response_known_oversize = parse_content_length(&parts.headers)
         .map(|len| len > bytes_limit_u64(max_body_bytes))
         .unwrap_or(false);
@@ -3802,7 +3827,7 @@ async fn handle_proxy_request(
                 Response::from_parts(parts, boxed_incoming(body))
             );
         }
-        if has_on_response_transform && route.body_oversize == BodyOversizePolicy::BypassCache {
+        if route.body_oversize == BodyOversizePolicy::BypassCache {
             tracing::debug!(
                 route = %route.route_ref,
                 limit_bytes = max_body_bytes,
@@ -3839,7 +3864,7 @@ async fn handle_proxy_request(
                     Response::from_parts(parts, boxed_prefetched_incoming(prefetched, remaining))
                 );
             }
-            if has_on_response_transform && route.body_oversize == BodyOversizePolicy::BypassCache {
+            if route.body_oversize == BodyOversizePolicy::BypassCache {
                 tracing::debug!(
                     route = %route.route_ref,
                     limit_bytes,
@@ -3870,135 +3895,36 @@ async fn handle_proxy_request(
     };
 
     #[cfg(feature = "scripting")]
-    let mut body_bytes = body_bytes;
-
-    #[cfg(feature = "scripting")]
-    if let Some(script) = route.transform.on_response.as_ref()
-        && let Err(err) =
-            apply_on_response_script(&route.route_ref, script, &mut parts, &mut body_bytes).await
-    {
-        tracing::debug!("failed to run on_response script: {err}");
-        respond!(
-            Some(upstream_latency),
-            proxy_simple_response(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "on_response script failed"
-            )
-        );
-    }
-
-    let record_response_status = should_record.then(|| parts.status.as_u16());
-    let record_response_headers = should_record.then(|| header_map_to_vec(&parts.headers));
-
-    if let (
-        true,
-        Some(storage),
-        Some(match_key),
-        Some(request_method),
-        Some(request_uri),
-        Some(request_headers),
-        Some(request_body),
-        Some(response_status),
-        Some(response_headers),
-    ) = (
-        should_record,
-        active_storage.as_ref(),
-        record_match_key,
-        record_request_method,
-        record_request_uri,
-        record_request_headers,
-        record_request_body,
-        record_response_status,
-        record_response_headers,
-    ) {
-        let created_at_unix_ms = match Recording::now_unix_ms() {
-            Ok(ts) => ts,
-            Err(err) => {
-                tracing::debug!("failed to compute recording timestamp: {err}");
-                respond!(
-                    Some(upstream_latency),
-                    proxy_simple_response(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "failed to persist recording",
-                    )
-                );
-            }
-        };
-
-        let mut recording = Recording {
-            match_key,
-            request_method,
-            request_uri,
-            request_headers,
-            request_body,
-            response_status,
-            response_headers,
-            response_trailers: header_map_to_vec(&trailers),
-            response_body: body_bytes.to_vec(),
-            created_at_unix_ms,
-        };
-
-        #[cfg(not(feature = "scripting"))]
-        if route.transform.on_record.is_some() {
-            tracing::debug!(
-                route = %route.route_ref,
-                "on_record script is configured but scripting support is disabled"
-            );
+    let (body_bytes, response_chunks) = {
+        let mut transformed = body_bytes.clone();
+        if let Some(script) = route.transform.on_response.as_ref()
+            && let Err(err) =
+                apply_on_response_script(&route.route_ref, script, &mut parts, &mut transformed)
+                    .await
+        {
+            tracing::debug!("failed to run on_response script: {err}");
             respond!(
                 Some(upstream_latency),
                 proxy_simple_response(
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    "on_record script configured but this replayproxy build does not include scripting support",
+                    "on_response script failed"
                 )
             );
         }
+        let chunks = if body_bytes == transformed {
+            response_chunks
+        } else {
+            Vec::new()
+        };
+        (transformed, chunks)
+    };
 
-        #[cfg(feature = "scripting")]
-        if let Some(script) = route.transform.on_record.as_ref()
-            && let Err(err) = apply_on_record_script(&route.route_ref, script, &mut recording).await
-        {
-            tracing::debug!("failed to run on_record script: {err}");
-            respond!(
-                Some(upstream_latency),
-                proxy_simple_response(StatusCode::INTERNAL_SERVER_ERROR, "on_record script failed")
-            );
-        }
-
-        let request_query_norm = normalized_query_from_request_uri(recording.request_uri.as_str());
-        let pre_redaction_response_body = recording.response_body.clone();
-        recording.request_uri =
-            redact_recording_request_uri(recording.request_uri.as_str(), route.redact.as_ref());
-        recording.request_headers =
-            redact_recording_headers(recording.request_headers, route.redact.as_ref());
-        recording.response_headers =
-            redact_recording_headers(recording.response_headers, route.redact.as_ref());
-        recording.response_trailers =
-            redact_recording_headers(recording.response_trailers, route.redact.as_ref());
-        recording.request_body =
-            redact_recording_body_json(recording.request_body.as_slice(), route.redact.as_ref());
-        recording.response_body =
-            redact_recording_body_json(recording.response_body.as_slice(), route.redact.as_ref());
-        let response_chunks = response_chunks_for_storage(
-            pre_redaction_response_body.as_slice(),
-            recording.response_body.as_slice(),
-            response_chunks,
-        );
-
-        match storage
-            .insert_recording_with_query_norm(recording, Some(request_query_norm))
-            .await
-        {
-            Ok(recording_id) => {
-                state.status.increment_active_session_recordings_total();
-                if let Err(err) = storage
-                    .insert_response_chunks(recording_id, response_chunks)
-                    .await
-                {
-                    tracing::debug!("failed to persist response chunks: {err}");
-                }
-            }
-            Err(err) => tracing::debug!("failed to persist recording: {err}"),
-        }
+    if let Some(capture) = capture {
+        let mut capture = capture(&parts);
+        capture.draft.recording.response_body = body_bytes.to_vec();
+        capture.draft.recording.response_trailers = header_map_to_vec(&trailers);
+        capture.draft.chunks = response_chunks;
+        capture.finish(&state.commits);
     }
 
     respond!(
@@ -4008,75 +3934,6 @@ async fn handle_proxy_request(
             with_response_trailers(boxed_full(body_bytes), trailers)
         )
     );
-}
-
-fn response_chunks_for_storage(
-    original_body: &[u8],
-    stored_body: &[u8],
-    chunks: Vec<ResponseChunk>,
-) -> Vec<ResponseChunk> {
-    if chunks.is_empty() {
-        return Vec::new();
-    }
-
-    if original_body == stored_body {
-        return chunks;
-    }
-
-    rechunk_stored_body_preserving_metadata(stored_body, chunks)
-}
-
-fn rechunk_stored_body_preserving_metadata(
-    stored_body: &[u8],
-    chunks: Vec<ResponseChunk>,
-) -> Vec<ResponseChunk> {
-    if chunks.is_empty() {
-        return Vec::new();
-    }
-
-    let chunk_count = chunks.len();
-    let total_original_len = chunks
-        .iter()
-        .map(|chunk| chunk.chunk_body.len() as u128)
-        .sum::<u128>();
-    let stored_len = stored_body.len();
-    let stored_len_u128 = stored_len as u128;
-
-    // If the original stream body was empty, keep chunk metadata and place the stored body
-    // in the last chunk so replay still emits the original number of chunks in order.
-    if total_original_len == 0 {
-        return chunks
-            .into_iter()
-            .enumerate()
-            .map(|(idx, mut chunk)| {
-                chunk.chunk_body = if idx + 1 == chunk_count {
-                    stored_body.to_vec()
-                } else {
-                    Vec::new()
-                };
-                chunk
-            })
-            .collect();
-    }
-
-    let mut consumed_original_len = 0u128;
-    let mut rechunked = Vec::with_capacity(chunk_count);
-    for (idx, mut chunk) in chunks.into_iter().enumerate() {
-        let chunk_original_len = chunk.chunk_body.len() as u128;
-        let next_consumed_original_len = consumed_original_len.saturating_add(chunk_original_len);
-        let start = ((consumed_original_len * stored_len_u128) / total_original_len) as usize;
-        let end = if idx + 1 == chunk_count {
-            stored_len
-        } else {
-            ((next_consumed_original_len * stored_len_u128) / total_original_len) as usize
-        };
-
-        chunk.chunk_body = stored_body[start..end].to_vec();
-        rechunked.push(chunk);
-        consumed_original_len = next_consumed_original_len;
-    }
-
-    rechunked
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -4242,12 +4099,16 @@ fn response_from_recording(
         ..
     } = recording;
     let body_len = response_body.len();
+    let response_chunks =
+        response_chunks.filter(|chunks| crate::storage::valid_chunk_boundaries(chunks, body_len));
     let use_chunk_stream = response_chunks
         .as_ref()
         .map(|chunks| !chunks.is_empty())
         .unwrap_or(false);
     let body = match response_chunks {
-        Some(chunks) if !chunks.is_empty() => boxed_replay_chunks(chunks, preserve_timing),
+        Some(chunks) if !chunks.is_empty() => {
+            ReplayChunkBody::new(Bytes::from(response_body), chunks, preserve_timing).boxed()
+        }
         _ => boxed_full(Bytes::from(response_body)),
     };
     let trailers = recorded_header_map(response_trailers);
@@ -5265,7 +5126,7 @@ async fn apply_on_record_script(
     route_ref: &str,
     script: &LoadedScript,
     recording: &mut Recording,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     let ScriptHeaderProjection {
         utf8_headers: request_utf8_headers,
         binary_headers: request_binary_headers,
@@ -5302,8 +5163,9 @@ async fn apply_on_record_script(
         script_recording.response.headers,
         response_binary_headers,
     )?;
+    let changed = recording.response_body != script_recording.response.body;
     recording.response_body = script_recording.response.body;
-    Ok(())
+    Ok(changed)
 }
 
 #[cfg(feature = "scripting")]
@@ -5313,7 +5175,6 @@ async fn apply_on_replay_script(
     recording: &mut Recording,
     response_chunks: &mut Option<Vec<ResponseChunk>>,
 ) -> anyhow::Result<()> {
-    let original_body = recording.response_body.clone();
     let ScriptHeaderProjection {
         utf8_headers: response_utf8_headers,
         binary_headers: response_binary_headers,
@@ -5329,16 +5190,10 @@ async fn apply_on_replay_script(
     recording.response_status = response.status;
     recording.response_headers =
         script_headers_to_recording_headers(response.headers, response_binary_headers)?;
-    recording.response_body = response.body;
-
-    if let Some(chunks) = response_chunks.take() {
-        let adjusted = response_chunks_for_storage(
-            original_body.as_slice(),
-            recording.response_body.as_slice(),
-            chunks,
-        );
-        *response_chunks = Some(adjusted).filter(|chunks| !chunks.is_empty());
+    if recording.response_body != response.body {
+        *response_chunks = None;
     }
+    recording.response_body = response.body;
     Ok(())
 }
 
@@ -6790,14 +6645,6 @@ fn request_uri_for_recording(uri: &Uri) -> String {
         .unwrap_or_else(|| uri.path().to_owned())
 }
 
-fn recording_query_from_uri(uri: &str) -> Option<&str> {
-    uri.split_once('?').map(|(_, query)| query)
-}
-
-fn normalized_query_from_request_uri(uri: &str) -> String {
-    matching::normalized_query_fingerprint(recording_query_from_uri(uri))
-}
-
 fn redact_recording_request_uri(uri: &str, redact: Option<&RedactConfig>) -> String {
     redact_query_params_in_uri(uri, redact)
 }
@@ -7059,14 +6906,14 @@ mod tests {
         forward_proxy_upstream_uri, lookup_recording_for_request_with_subset_limit, mode_log_label,
         normalize_tunneled_https_request_uri, redact_recording_body_json, redact_recording_headers,
         redact_recording_request_uri, request_runtime_config_for_path,
-        reserve_delay_for_bucket_with_limits, resolve_request_url_log_mode,
-        response_chunks_for_storage, sanitize_match_key, select_route, summarize_route_diff,
+        reserve_delay_for_bucket_with_limits, resolve_request_url_log_mode, sanitize_match_key,
+        select_route, summarize_route_diff,
     };
     use crate::config::{
         BodyOversizePolicy, CacheMissPolicy, Config, RedactConfig, RequestUrlLogMode, RouteConfig,
         RouteMatchConfig, RouteMode,
     };
-    use crate::storage::{Recording, ResponseChunk, Storage};
+    use crate::storage::{Recording, Storage};
     use serde_json::Value;
     use tracing_subscriber::{filter::LevelFilter, fmt::MakeWriter};
 
@@ -8256,57 +8103,6 @@ ca_key = "{}"
             !output.contains(&expression),
             "log output leaked raw expression: {output}"
         );
-    }
-
-    #[test]
-    fn response_chunks_for_storage_preserves_chunk_metadata_when_redaction_changes_body() {
-        let original_body = br#"{"secret":"top-secret-1","items":[{"content":"top-secret-2"},{"content":"keep-me"}]}"#;
-        let stored_body =
-            br#"{"secret":"[REDACTED]","items":[{"content":"[REDACTED]"},{"content":"keep-me"}]}"#;
-        let chunks = vec![
-            ResponseChunk {
-                chunk_index: 0,
-                offset_ms: 0,
-                chunk_body: original_body[..26].to_vec(),
-            },
-            ResponseChunk {
-                chunk_index: 1,
-                offset_ms: 7,
-                chunk_body: original_body[26..58].to_vec(),
-            },
-            ResponseChunk {
-                chunk_index: 2,
-                offset_ms: 15,
-                chunk_body: original_body[58..].to_vec(),
-            },
-        ];
-
-        let stored_chunks = response_chunks_for_storage(original_body, stored_body, chunks);
-        assert_eq!(stored_chunks.len(), 3);
-        assert_eq!(
-            stored_chunks
-                .iter()
-                .map(|chunk| chunk.chunk_index)
-                .collect::<Vec<_>>(),
-            vec![0, 1, 2]
-        );
-        assert_eq!(
-            stored_chunks
-                .iter()
-                .map(|chunk| chunk.offset_ms)
-                .collect::<Vec<_>>(),
-            vec![0, 7, 15]
-        );
-
-        let reconstructed = stored_chunks
-            .iter()
-            .flat_map(|chunk| chunk.chunk_body.iter().copied())
-            .collect::<Vec<_>>();
-        assert_eq!(reconstructed, stored_body);
-
-        let stored_text = String::from_utf8_lossy(&reconstructed);
-        assert!(!stored_text.contains("top-secret-1"));
-        assert!(!stored_text.contains("top-secret-2"));
     }
 
     #[test]

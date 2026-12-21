@@ -7747,6 +7747,7 @@ body_json = ["$.auth.token", "$.messages[*].content"]
 
     let expected_match_key = replayproxy::matching::compute_match_key(
         config.routes[0].match_.as_ref(),
+        false,
         &Method::POST,
         &captured.uri,
         &captured.headers,
@@ -7760,6 +7761,7 @@ body_json = ["$.auth.token", "$.messages[*].content"]
     );
     let redacted_match_key = replayproxy::matching::compute_match_key(
         config.routes[0].match_.as_ref(),
+        false,
         &Method::POST,
         &captured.uri,
         &redacted_match_headers,
@@ -7770,6 +7772,7 @@ body_json = ["$.auth.token", "$.messages[*].content"]
         br#"{"auth":{"token":"[REDACTED]"},"messages":[{"content":"first"},{"content":"second"}]}"#;
     let redacted_body_match_key = replayproxy::matching::compute_match_key(
         config.routes[0].match_.as_ref(),
+        false,
         &Method::POST,
         &captured.uri,
         &captured.headers,
@@ -10173,6 +10176,7 @@ async fn seed_replay_get_recording(
     let request_uri: Uri = request_uri.parse().unwrap();
     let match_key = replayproxy::matching::compute_match_key(
         None,
+        false,
         &Method::GET,
         &request_uri,
         &hyper::HeaderMap::new(),
@@ -10200,6 +10204,7 @@ async fn seed_streaming_replay_recording(storage_root: &std::path::Path, session
     let request_uri: Uri = "/api/stream".parse().unwrap();
     let match_key = replayproxy::matching::compute_match_key(
         None,
+        false,
         &Method::GET,
         &request_uri,
         &hyper::HeaderMap::new(),

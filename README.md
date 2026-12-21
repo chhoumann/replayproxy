@@ -471,6 +471,7 @@ replayproxy mode --config ./replayproxy.toml set hybrid --admin-addr 127.0.0.1:8
 Matching:
 
 - Match key is built from normalized method/path/query/headers/body rules.
+- Forward-proxy routes (no `upstream`) also match on the target `scheme://host:port`, so the same path on two hosts records and replays separately. Forward-proxy recordings made before this rule replay as misses and need to be recorded again.
 - Query mode `subset` excludes query from hash and resolves candidates at lookup time.
 - Recording lookup is latest-match wins.
 
@@ -479,6 +480,7 @@ Redaction:
 - Redaction runs before persistence.
 - Supports header, query-parameter, and JSONPath body redaction.
 - Matching still uses pre-redaction request values.
+- With `body_json` redaction, recorded upstream requests ask for `Accept-Encoding: identity`, and a request or response that is still content-encoded (gzip, br, ...) is not recorded, because redaction cannot read inside it.
 - Internal subset-query lookup metadata is persisted as hashed query-parameter fingerprints.
 
 Replay miss behavior:

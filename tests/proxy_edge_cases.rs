@@ -1,0 +1,501 @@
+//! End-to-end edge cases against a real in-process proxy and localhost upstreams.
+
+use std::{
+    net::SocketAddr,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use http_body_util::{BodyExt as _, Full};
+use hyper::{
+    Method, Request, Response, StatusCode, Uri,
+    body::{Bytes, Incoming},
+    header::{self, HeaderValue},
+    service::service_fn,
+};
+use hyper_util::{
+    client::legacy::{Client, connect::HttpConnector},
+    rt::{TokioExecutor, TokioIo},
+    server::conn::auto::Builder as ConnectionBuilder,
+};
+use replayproxy::storage::{Recording, Storage};
+use rusqlite::Connection;
+use tokio::{
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    net::{TcpListener, TcpStream},
+    time::timeout,
+};
+
+const SECRET: &str = "sk-live-0123456789";
+
+#[derive(Debug, Clone)]
+struct Seen {
+    method: Method,
+    headers: hyper::HeaderMap,
+    body: Bytes,
+}
+
+type Handler = Arc<dyn Fn(&Seen) -> Response<Full<Bytes>> + Send + Sync>;
+
+/// Serves every connection with `handler` and records each request it receives.
+async fn spawn_upstream(handler: Handler) -> (SocketAddr, Arc<Mutex<Vec<Seen>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_by_server = Arc::clone(&seen);
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let handler = Arc::clone(&handler);
+            let seen = Arc::clone(&seen_by_server);
+            tokio::spawn(async move {
+                let service = service_fn(move |req: Request<Incoming>| {
+                    let handler = Arc::clone(&handler);
+                    let seen = Arc::clone(&seen);
+                    async move {
+                        let (parts, body) = req.into_parts();
+                        let request = Seen {
+                            method: parts.method,
+                            headers: parts.headers,
+                            body: body.collect().await?.to_bytes(),
+                        };
+                        let response = handler(&request);
+                        seen.lock().unwrap().push(request);
+                        Ok::<_, hyper::Error>(response)
+                    }
+                });
+                let _ = ConnectionBuilder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    (addr, seen)
+}
+
+fn client() -> Client<HttpConnector, Full<Bytes>> {
+    Client::builder(TokioExecutor::new()).build(HttpConnector::new())
+}
+
+async fn serve(config_toml: &str) -> replayproxy::proxy::ProxyHandle {
+    let config = replayproxy::config::Config::from_toml_str(config_toml).unwrap();
+    replayproxy::proxy::serve(&config).await.unwrap()
+}
+
+fn proxy_config(storage: &Path, mode: &str, route: &str) -> String {
+    format!(
+        r#"
+[proxy]
+listen = "127.0.0.1:0"
+mode = "{mode}"
+
+[storage]
+path = "{}"
+active_session = "default"
+
+{route}
+"#,
+        storage.display()
+    )
+}
+
+fn stored_response_bodies(storage: &Path) -> Vec<Vec<u8>> {
+    let conn = Connection::open(storage.join("default").join("recordings.db")).unwrap();
+    let mut statement = conn
+        .prepare("SELECT response_body FROM recordings ORDER BY id")
+        .unwrap();
+    statement
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack
+        .windows(needle.len())
+        .any(|window| window == needle)
+}
+
+/// A real gzip member that uses one stored (uncompressed) deflate block, so the plaintext stays
+/// visible in the encoded bytes and no compression dependency is needed.
+fn gzip_stored(data: &[u8]) -> Vec<u8> {
+    let mut crc = 0xffff_ffffu32;
+    for byte in data {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xedb8_8320 & (crc & 1).wrapping_neg());
+        }
+    }
+    let len = u16::try_from(data.len()).unwrap();
+    let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff, 1];
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(&(!len).to_le_bytes());
+    out.extend_from_slice(data);
+    out.extend_from_slice(&(!crc).to_le_bytes());
+    out.extend_from_slice(&u32::try_from(data.len()).unwrap().to_le_bytes());
+    out
+}
+
+fn secret_json() -> Vec<u8> {
+    format!(r#"{{"api_key":"{SECRET}","ok":true}}"#).into_bytes()
+}
+
+fn json_response(gzip: bool) -> Response<Full<Bytes>> {
+    let json = secret_json();
+    let builder = Response::builder().header(header::CONTENT_TYPE, "application/json");
+    if gzip {
+        builder
+            .header(header::CONTENT_ENCODING, "gzip")
+            .body(Full::new(Bytes::from(gzip_stored(&json))))
+            .unwrap()
+    } else {
+        builder.body(Full::new(Bytes::from(json))).unwrap()
+    }
+}
+
+const REDACTED_ROUTE: &str = r#"
+[[routes]]
+path_prefix = "/"
+upstream = "http://UPSTREAM"
+
+[routes.redact]
+body_json = ["$.api_key"]
+"#;
+
+async fn record_gzip_request(storage: &Path, upstream: SocketAddr) -> (StatusCode, Bytes) {
+    let route = REDACTED_ROUTE.replace("UPSTREAM", &upstream.to_string());
+    let proxy = serve(&proxy_config(storage, "record", &route)).await;
+    let request = Request::get(format!("http://{}/v1/keys", proxy.listen_addr))
+        .header(header::ACCEPT_ENCODING, "gzip, deflate, br")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let response = client().request(request).await.unwrap();
+    let status = response.status();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    proxy.shutdown().await;
+    (status, body)
+}
+
+#[tokio::test]
+async fn body_json_redaction_applies_when_client_accepts_gzip() {
+    // Like most real APIs, this upstream compresses only when the client asks for it.
+    let (upstream, seen) = spawn_upstream(Arc::new(|request: &Seen| {
+        let accepts_gzip = request
+            .headers
+            .get(header::ACCEPT_ENCODING)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.contains("gzip"));
+        json_response(accepts_gzip)
+    }))
+    .await;
+    let storage = tempfile::tempdir().unwrap();
+
+    let (status, body) = record_gzip_request(storage.path(), upstream).await;
+
+    assert_eq!(status, StatusCode::OK);
+    let stored = stored_response_bodies(storage.path());
+    assert_eq!(stored.len(), 1, "the redacted response should be recorded");
+    assert!(
+        !contains(&stored[0], SECRET.as_bytes()),
+        "body_json redaction was bypassed by a gzip response: {:?}",
+        String::from_utf8_lossy(&stored[0])
+    );
+    assert_eq!(body.as_ref(), secret_json().as_slice());
+    assert_eq!(
+        seen.lock().unwrap()[0].headers.get(header::ACCEPT_ENCODING),
+        Some(&HeaderValue::from_static("identity"))
+    );
+    let stored: serde_json::Value = serde_json::from_slice(&stored[0]).unwrap();
+    assert_eq!(stored["api_key"], "[REDACTED]");
+}
+
+#[tokio::test]
+async fn body_json_redaction_refuses_to_store_bodies_it_cannot_decode() {
+    // This upstream ignores Accept-Encoding and always compresses.
+    let (upstream, _seen) = spawn_upstream(Arc::new(|_: &Seen| json_response(true))).await;
+    let storage = tempfile::tempdir().unwrap();
+
+    let (status, body) = record_gzip_request(storage.path(), upstream).await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), gzip_stored(&secret_json()).as_slice());
+    let stored = stored_response_bodies(storage.path());
+    assert!(
+        stored.iter().all(|body| !contains(body, SECRET.as_bytes())),
+        "body_json redaction was bypassed by a content-encoded response: {} recording(s) hold the secret",
+        stored.len()
+    );
+}
+
+#[tokio::test]
+async fn head_replay_keeps_recorded_content_length() {
+    let (upstream, _seen) = spawn_upstream(Arc::new(|request: &Seen| {
+        assert_eq!(request.method, Method::HEAD);
+        let mut response = Response::new(Full::new(Bytes::new()));
+        response
+            .headers_mut()
+            .insert(header::CONTENT_LENGTH, HeaderValue::from_static("4096"));
+        response
+    }))
+    .await;
+    let storage = tempfile::tempdir().unwrap();
+    let route = format!("[[routes]]\npath_prefix = \"/\"\nupstream = \"http://{upstream}\"\n");
+
+    let mut content_lengths = Vec::new();
+    for mode in ["record", "replay"] {
+        let proxy = serve(&proxy_config(storage.path(), mode, &route)).await;
+        let request = Request::head(format!("http://{}/file.bin", proxy.listen_addr))
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let response = client().request(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{mode}");
+        content_lengths.push(response.headers().get(header::CONTENT_LENGTH).cloned());
+        proxy.shutdown().await;
+    }
+
+    assert_eq!(
+        content_lengths,
+        vec![Some(HeaderValue::from_static("4096")); 2],
+        "replayed HEAD response must keep the recorded Content-Length, not the empty body length"
+    );
+}
+
+#[tokio::test]
+async fn forward_proxy_replay_does_not_serve_one_hosts_recording_for_another() {
+    let host_response = |name: &'static str| -> Handler {
+        Arc::new(move |_: &Seen| Response::new(Full::new(Bytes::from(name))))
+    };
+    let (host_a, _) = spawn_upstream(host_response("from-a")).await;
+    let (host_b, _) = spawn_upstream(host_response("from-b")).await;
+    let storage = tempfile::tempdir().unwrap();
+    let route = "[[routes]]\npath_prefix = \"/\"\n";
+
+    let mut replayed = Vec::new();
+    for mode in ["record", "replay"] {
+        let proxy = serve(&proxy_config(storage.path(), mode, route)).await;
+        let proxied = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::http(format!("http://{}", proxy.listen_addr)).unwrap())
+            .build()
+            .unwrap();
+        for host in [host_a, host_b] {
+            let response = proxied
+                .get(format!("http://{host}/same/path"))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status().as_u16(), 200, "{mode} {host}");
+            let body = response.text().await.unwrap();
+            if mode == "replay" {
+                replayed.push(body);
+            }
+        }
+        proxy.shutdown().await;
+    }
+
+    assert_eq!(
+        replayed,
+        ["from-a", "from-b"],
+        "replay served another host's recording for the same path"
+    );
+}
+
+/// Writes raw bytes to the proxy and returns everything it sends back before closing.
+async fn raw_exchange(addr: SocketAddr, request: &[u8]) -> String {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream.write_all(request).await.unwrap();
+    let mut response = Vec::new();
+    timeout(Duration::from_secs(10), stream.read_to_end(&mut response))
+        .await
+        .expect("proxy should close the connection")
+        .unwrap();
+    String::from_utf8_lossy(&response).into_owned()
+}
+
+#[tokio::test]
+async fn conflicting_request_framing_cannot_smuggle_a_second_upstream_request() {
+    let (upstream, seen) =
+        spawn_upstream(Arc::new(|_: &Seen| Response::new(Full::new(Bytes::new())))).await;
+    let storage = tempfile::tempdir().unwrap();
+    let route = format!("[[routes]]\npath_prefix = \"/\"\nupstream = \"http://{upstream}\"\n");
+    let proxy = serve(&proxy_config(storage.path(), "record", &route)).await;
+    // The chunked body carries what an upstream trusting Content-Length would parse as a
+    // second request.
+    let hidden = "GET /admin HTTP/1.1\r\nHost: localhost\r\n\r\n";
+    let request = format!(
+        "POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\nbody{hidden}\r\n0\r\n\r\n",
+        4 + hidden.len()
+    );
+
+    let response = raw_exchange(proxy.listen_addr, request.as_bytes()).await;
+    proxy.shutdown().await;
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(
+        seen.len(),
+        1,
+        "upstream parsed a smuggled request; proxy answered {response:?}"
+    );
+    assert_eq!(seen[0].body, format!("body{hidden}").as_bytes());
+    assert!(response.starts_with("HTTP/1.1 200"), "{response:?}");
+}
+
+#[tokio::test]
+async fn concurrent_records_and_replays_never_cross_responses() {
+    const REQUESTS: usize = 32;
+    let (upstream, _seen) = spawn_upstream(Arc::new(|request: &Seen| {
+        let mut body = b"echo:".to_vec();
+        body.extend_from_slice(&request.body);
+        Response::new(Full::new(Bytes::from(body)))
+    }))
+    .await;
+    let storage = tempfile::tempdir().unwrap();
+    let route = format!("[[routes]]\npath_prefix = \"/\"\nupstream = \"http://{upstream}\"\n");
+
+    for mode in ["record", "replay"] {
+        let proxy = serve(&proxy_config(storage.path(), mode, &route)).await;
+        let tasks: Vec<_> = (0..REQUESTS)
+            .map(|index| {
+                let url = format!("http://{}/work", proxy.listen_addr);
+                tokio::spawn(async move {
+                    let request = Request::post(url)
+                        .body(Full::new(Bytes::from(format!("job-{index}"))))
+                        .unwrap();
+                    let response = client().request(request).await.unwrap();
+                    let status = response.status();
+                    let body = response.into_body().collect().await.unwrap().to_bytes();
+                    (index, status, body)
+                })
+            })
+            .collect();
+        for task in tasks {
+            let (index, status, body) = task.await.unwrap();
+            assert_eq!(status, StatusCode::OK, "{mode} job-{index}: {body:?}");
+            assert_eq!(body, format!("echo:job-{index}").as_bytes(), "{mode}");
+        }
+        proxy.shutdown().await;
+        assert_eq!(
+            stored_response_bodies(storage.path()).len(),
+            REQUESTS,
+            "{mode}: every concurrent request should be recorded exactly once"
+        );
+    }
+}
+
+#[tokio::test]
+async fn corrupt_recordings_cannot_inject_headers_or_crash_replay() {
+    let storage = tempfile::tempdir().unwrap();
+    let config = proxy_config(
+        storage.path(),
+        "replay",
+        "[[routes]]\npath_prefix = \"/\"\nupstream = \"http://127.0.0.1:9\"\n",
+    );
+    let match_key_for = |path: &str| {
+        replayproxy::matching::compute_match_key(
+            None,
+            false,
+            &Method::GET,
+            &path.parse::<Uri>().unwrap(),
+            &hyper::HeaderMap::new(),
+            b"",
+        )
+        .unwrap()
+    };
+    let recording = |path: &str, status: u16, headers: Vec<(&str, &[u8])>| Recording {
+        match_key: match_key_for(path),
+        request_method: "GET".to_owned(),
+        request_uri: path.to_owned(),
+        request_headers: Vec::new(),
+        request_body: Vec::new(),
+        response_status: status,
+        response_headers: headers
+            .into_iter()
+            .map(|(name, value)| (name.to_owned(), value.to_vec()))
+            .collect(),
+        response_trailers: Vec::new(),
+        response_body: b"replayed".to_vec(),
+        created_at_unix_ms: 0,
+    };
+    // Recordings can arrive from imported session files, so treat them as untrusted.
+    let store = Storage::open(storage.path().join("default").join("recordings.db")).unwrap();
+    store
+        .insert_recording(recording(
+            "/inject",
+            200,
+            vec![
+                ("x-note", b"ok\r\nset-cookie: session=attacker".as_slice()),
+                ("bad header", b"value".as_slice()),
+                ("x-kept", b"yes".as_slice()),
+                ("content-length", b"999".as_slice()),
+            ],
+        ))
+        .await
+        .unwrap();
+    store
+        .insert_recording(recording("/bad-status", 42, Vec::new()))
+        .await
+        .unwrap();
+    drop(store);
+    let proxy = serve(&config).await;
+
+    let injected = raw_exchange(
+        proxy.listen_addr,
+        b"GET /inject HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    let bad_status = raw_exchange(
+        proxy.listen_addr,
+        b"GET /bad-status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    proxy.shutdown().await;
+
+    let injected_lower = injected.to_ascii_lowercase();
+    assert!(injected.starts_with("HTTP/1.1 200"), "{injected:?}");
+    assert!(
+        !injected_lower.contains("set-cookie"),
+        "recorded header value injected a header: {injected:?}"
+    );
+    assert!(injected_lower.contains("x-kept: yes"), "{injected:?}");
+    assert!(
+        injected_lower.contains("content-length: 8\r\n") && injected.ends_with("\r\n\r\nreplayed"),
+        "replay must frame the body it sends, not the recorded length: {injected:?}"
+    );
+    assert!(bad_status.starts_with("HTTP/1.1 500"), "{bad_status:?}");
+}
+
+#[tokio::test]
+async fn encoded_responses_replay_byte_for_byte_without_redaction() {
+    let encoded = gzip_stored(b"compressed payload");
+    let upstream_body = encoded.clone();
+    let (upstream, _seen) = spawn_upstream(Arc::new(move |_: &Seen| {
+        Response::builder()
+            .header(header::CONTENT_ENCODING, "gzip")
+            .body(Full::new(Bytes::from(upstream_body.clone())))
+            .unwrap()
+    }))
+    .await;
+    let storage = tempfile::tempdir().unwrap();
+    let route = format!("[[routes]]\npath_prefix = \"/\"\nupstream = \"http://{upstream}\"\n");
+
+    for mode in ["record", "replay"] {
+        let proxy = serve(&proxy_config(storage.path(), mode, &route)).await;
+        let request = Request::get(format!("http://{}/asset", proxy.listen_addr))
+            .header(header::ACCEPT_ENCODING, "gzip")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let response = client().request(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{mode}");
+        assert_eq!(
+            response.headers().get(header::CONTENT_ENCODING),
+            Some(&HeaderValue::from_static("gzip")),
+            "{mode}"
+        );
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(body.as_ref(), encoded.as_slice(), "{mode}");
+        proxy.shutdown().await;
+    }
+}

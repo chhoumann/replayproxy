@@ -34,8 +34,30 @@ impl RecordingDraft {
         {
             finalized.chunks.clear();
         }
+        let recording = &finalized.recording;
+        if route
+            .redact
+            .as_ref()
+            .is_some_and(|redact| !redact.body_json.is_empty())
+            && (is_content_encoded(&recording.request_headers)
+                || is_content_encoded(&recording.response_headers))
+        {
+            tracing::warn!(
+                route = %route.route_ref,
+                "not recording: body_json redaction cannot inspect a content-encoded body"
+            );
+            anyhow::bail!("content-encoded body with body_json redaction");
+        }
         Ok(finalized.redact(route.redact.as_ref()))
     }
+}
+
+/// Redaction parses bodies as JSON, so it cannot see inside gzip, br, or any other coding.
+fn is_content_encoded(headers: &[(String, Vec<u8>)]) -> bool {
+    headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("content-encoding")
+            && !value.trim_ascii().eq_ignore_ascii_case(b"identity")
+    })
 }
 
 impl FinalRecording {

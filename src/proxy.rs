@@ -262,7 +262,13 @@ pub async fn serve(config: &Config) -> anyhow::Result<ProxyHandle> {
             tokio::select! {
                 _ = &mut shutdown_rx => break,
                 accept = listener.accept() => {
-                    let Ok((stream, _peer)) = accept else { continue };
+                    let (stream, _peer) = match accept {
+                        Ok(accepted) => accepted,
+                        Err(err) => {
+                            back_off_after_accept_error(err).await;
+                            continue;
+                        }
+                    };
                     let io = TokioIo::new(stream);
                     let state = Arc::clone(&state);
                     let status = Arc::clone(&state.status);
@@ -303,7 +309,13 @@ pub async fn serve(config: &Config) -> anyhow::Result<ProxyHandle> {
                 tokio::select! {
                     _ = &mut admin_shutdown_rx => break,
                     accept = admin_listener.accept() => {
-                        let Ok((stream, _peer)) = accept else { continue };
+                        let (stream, _peer) = match accept {
+                            Ok(accepted) => accepted,
+                            Err(err) => {
+                                back_off_after_accept_error(err).await;
+                                continue;
+                            }
+                        };
                         let io = TokioIo::new(stream);
                         let admin_state = Arc::clone(&admin_state);
                         tokio::spawn(async move {
@@ -336,6 +348,23 @@ pub async fn serve(config: &Config) -> anyhow::Result<ProxyHandle> {
         retention_pruner_shutdown_tx,
         retention_pruner_join,
     })
+}
+
+/// Errors such as EMFILE persist until some other socket closes, which raises no event to wait
+/// on, so retrying at once spins a core. One second matches axum's `serve`.
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_secs(1);
+
+async fn back_off_after_accept_error(err: std::io::Error) {
+    use std::io::ErrorKind;
+    // These concern one connection that is already gone; the listener itself is fine.
+    if matches!(
+        err.kind(),
+        ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset | ErrorKind::ConnectionRefused
+    ) {
+        return;
+    }
+    tracing::warn!("accept failed: {err}; retrying in {ACCEPT_ERROR_BACKOFF:?}");
+    tokio::time::sleep(ACCEPT_ERROR_BACKOFF).await;
 }
 
 fn resolve_request_url_log_mode(config: &Config) -> RequestUrlLogMode {
@@ -590,8 +619,6 @@ struct ProxyRoute {
     websocket_mode: Option<WebSocketRecordingMode>,
     grpc: Option<RouteGrpcDescriptors>,
     rate_limit: Option<RouteRateLimit>,
-    // Consumed by upcoming redaction storage steps.
-    #[allow(dead_code)]
     redact: Option<RedactConfig>,
     transform: RouteTransformScripts,
 }
@@ -2991,13 +3018,12 @@ async fn handle_proxy_request(
                     )
                 );
             };
-            let websocket_match_key =
-                match websocket_match_key_for_request(route.match_config.as_ref(), &req) {
-                    Ok(match_key) => match_key,
-                    Err((status, message)) => {
-                        respond!(None, proxy_simple_response(status, message))
-                    }
-                };
+            let websocket_match_key = match websocket_match_key_for_request(&route, &req) {
+                Ok(match_key) => match_key,
+                Err((status, message)) => {
+                    respond!(None, proxy_simple_response(status, message))
+                }
+            };
             let replay_started_at = Instant::now();
             let lookup_result = lookup_recording_for_request(
                 storage,
@@ -3102,13 +3128,12 @@ async fn handle_proxy_request(
         let pending_websocket_recording =
             if matches!(route.mode, RouteMode::Record | RouteMode::PassthroughCache) {
                 if let Some(storage) = active_storage {
-                    let websocket_match_key =
-                        match websocket_match_key_for_request(route.match_config.as_ref(), &req) {
-                            Ok(match_key) => match_key,
-                            Err((status, message)) => {
-                                respond!(None, proxy_simple_response(status, message));
-                            }
-                        };
+                    let websocket_match_key = match websocket_match_key_for_request(&route, &req) {
+                        Ok(match_key) => match_key,
+                        Err((status, message)) => {
+                            respond!(None, proxy_simple_response(status, message));
+                        }
+                    };
 
                     Some(PendingWebSocketRecording {
                         storage,
@@ -3574,6 +3599,7 @@ async fn handle_proxy_request(
     let match_key = if active_storage.is_some() {
         match matching::compute_match_key(
             match_route_config,
+            route.upstream.is_none(),
             &parts.method,
             &parts.uri,
             &parts.headers,
@@ -3760,6 +3786,18 @@ async fn handle_proxy_request(
     }
     parts.uri = upstream_uri.clone();
     set_host_header(&mut parts.headers, &upstream_uri);
+    // body_json redaction needs a readable body; recording refuses content-encoded ones.
+    if capture.is_some()
+        && route
+            .redact
+            .as_ref()
+            .is_some_and(|redact| !redact.body_json.is_empty())
+    {
+        parts.headers.insert(
+            header::ACCEPT_ENCODING,
+            HeaderValue::from_static("identity"),
+        );
+    }
 
     let upstream_req = Request::from_parts(parts, boxed_full(body_bytes));
 
@@ -4092,12 +4130,17 @@ fn response_from_recording(
     preserve_timing: bool,
 ) -> Response<ProxyBody> {
     let Recording {
+        request_method,
         response_status,
         response_headers,
         response_trailers,
         response_body,
         ..
     } = recording;
+    // These responses never carry a body, so Content-Length describes the resource and the
+    // recorded value must be replayed as is (RFC 9110 sections 8.6 and 15.4.5).
+    let bodiless = request_method.eq_ignore_ascii_case("HEAD")
+        || matches!(response_status, 100..=199 | 204 | 304);
     let body_len = response_body.len();
     let response_chunks =
         response_chunks.filter(|chunks| crate::storage::valid_chunk_boundaries(chunks, body_len));
@@ -4119,10 +4162,10 @@ fn response_from_recording(
     strip_hop_by_hop_headers(response.headers_mut());
     if use_chunk_stream {
         response.headers_mut().remove(header::CONTENT_LENGTH);
-    } else if let Ok(content_length) = HeaderValue::from_str(&body_len.to_string()) {
+    } else if !bodiless {
         response
             .headers_mut()
-            .insert(header::CONTENT_LENGTH, content_length);
+            .insert(header::CONTENT_LENGTH, HeaderValue::from(body_len));
     }
 
     response
@@ -5390,11 +5433,12 @@ fn is_websocket_upgrade_request(req: &Request<Incoming>) -> bool {
 }
 
 fn websocket_match_key_for_request(
-    route_match_config: Option<&RouteMatchConfig>,
+    route: &ProxyRoute,
     req: &Request<Incoming>,
 ) -> Result<String, (StatusCode, &'static str)> {
     matching::compute_match_key(
-        route_match_config,
+        route.match_config.as_ref(),
+        route.upstream.is_none(),
         req.method(),
         req.uri(),
         req.headers(),

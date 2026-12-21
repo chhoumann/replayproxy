@@ -78,7 +78,7 @@ Implications:
 
 To ensure deterministic matching, request components are normalized before hashing:
 
-- **Scheme/authority**: ignored for matching (only `path`/`query` participate).
+- **Scheme/authority**: ignored for reverse-proxy routes. Forward-proxy routes (no `upstream`) match on the lowercased `scheme://host:port`, with the default port filled in.
 - **Method**: normalized as an ASCII-uppercase token.
 - **Path**: `URI.path` as-is (no percent-decoding).
 - **Query**: parsed as raw `name=value` pairs (no percent-decoding), sorted by name then value; repeated keys are preserved.

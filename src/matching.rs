@@ -63,7 +63,11 @@ impl std::error::Error for MatchKeyError {
 ///
 /// Included dimensions are controlled by `route_match`:
 /// - `method`: uppercased (ASCII) HTTP method
-/// - `path`: `Uri::path()` as-is (scheme/authority are ignored)
+/// - `origin` (only when `forward_proxy` is set): lowercased `scheme://host:port` with the
+///   scheme's default port filled in. A forward proxy sends one route to many hosts, so the
+///   origin is part of the request's identity; reverse-proxy routes ignore it because their
+///   upstream is fixed by config.
+/// - `path`: `Uri::path()` as-is
 /// - `query`:
 ///   - `ignore`: excluded
 ///   - `exact`: parsed as raw `name=value` pairs (no percent-decoding), sorted by name then value,
@@ -74,6 +78,7 @@ impl std::error::Error for MatchKeyError {
 /// - `body`: raw bytes as received (or selected JSONPath values when `body_json` is configured)
 pub fn compute_match_key(
     route_match: Option<&RouteMatchConfig>,
+    forward_proxy: bool,
     method: &hyper::Method,
     uri: &hyper::Uri,
     headers: &hyper::HeaderMap,
@@ -85,6 +90,10 @@ pub fn compute_match_key(
 
     if match_cfg.method {
         hash_tagged_str(&mut hasher, b"method", normalized_method(method).as_ref());
+    }
+
+    if forward_proxy {
+        hash_tagged_str(&mut hasher, b"origin", &normalized_origin(uri));
     }
 
     if match_cfg.path {
@@ -122,6 +131,14 @@ pub fn compute_match_key(
 
     let digest = hasher.finalize();
     Ok(hex_encode(&digest))
+}
+
+fn normalized_origin(uri: &hyper::Uri) -> String {
+    let scheme = uri.scheme_str().unwrap_or_default().to_ascii_lowercase();
+    let host = uri.host().unwrap_or_default().to_ascii_lowercase();
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let port = uri.port_u16().unwrap_or(default_port);
+    format!("{scheme}://{host}:{port}")
 }
 
 #[derive(Debug, Clone)]
@@ -249,19 +266,6 @@ pub(crate) fn stored_query_norm_fingerprints(stored_query_norm: &str) -> Vec<Str
         .collect()
 }
 
-fn normalized_query_from_sorted(sorted: &[(&str, &str)]) -> String {
-    let mut normalized = String::new();
-    for (idx, (name, value)) in sorted.iter().enumerate() {
-        if idx > 0 {
-            normalized.push('&');
-        }
-        normalized.push_str(name);
-        normalized.push('=');
-        normalized.push_str(value);
-    }
-    normalized
-}
-
 fn query_param_fingerprint(name: &str, value: &str) -> String {
     let mut hasher = Sha256::new();
     hash_len_prefixed(&mut hasher, b"query_param_fingerprint_v1");
@@ -294,29 +298,6 @@ fn normalized_query_fingerprint_from_sorted(sorted: &[(&str, &str)]) -> String {
         .collect();
     let digest_segments: Vec<&str> = digests.iter().map(String::as_str).collect();
     normalized_query_fingerprint_from_segments(&digest_segments)
-}
-
-fn append_subset_query_candidates<'a>(
-    grouped: &[(&'a str, &'a str, usize)],
-    group_idx: usize,
-    current: &mut Vec<(&'a str, &'a str)>,
-    out: &mut Vec<String>,
-) {
-    if group_idx == grouped.len() {
-        out.push(normalized_query_from_sorted(current));
-        return;
-    }
-
-    let (name, value, count) = grouped[group_idx];
-    for selected in 0..=count {
-        for _ in 0..selected {
-            current.push((name, value));
-        }
-        append_subset_query_candidates(grouped, group_idx + 1, current, out);
-        for _ in 0..selected {
-            current.pop();
-        }
-    }
 }
 
 fn append_subset_query_fingerprint_candidates<'a>(
@@ -391,11 +372,6 @@ impl<'a> ParsedSubsetQuery<'a> {
     }
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn normalized_query(query: Option<&str>) -> String {
-    normalized_query_from_sorted(&query_params_sorted(query))
-}
-
 pub(crate) fn normalized_query_fingerprint(query: Option<&str>) -> String {
     normalized_query_fingerprint_from_sorted(&query_params_sorted(query))
 }
@@ -423,25 +399,6 @@ pub(crate) fn normalize_stored_query_norm_to_fingerprint(stored_query_norm: &str
     normalized_query_fingerprint(Some(stored_query_norm))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn subset_query_candidate_normalizations_with_limit(
-    query: Option<&str>,
-    max_candidates: usize,
-) -> Option<Vec<String>> {
-    let sorted = query_params_sorted(query);
-    if sorted.is_empty() {
-        return (max_candidates >= 1).then_some(vec![String::new()]);
-    }
-
-    let grouped = grouped_query_params(sorted);
-    let candidate_count = subset_query_candidate_count(&grouped, max_candidates)?;
-
-    let mut out = Vec::with_capacity(candidate_count);
-    let mut current = Vec::new();
-    append_subset_query_candidates(&grouped, 0, &mut current, &mut out);
-    Some(out)
-}
-
 pub(crate) fn subset_query_candidate_fingerprints_with_limit(
     query: Option<&str>,
     max_candidates: usize,
@@ -462,34 +419,6 @@ pub(crate) fn subset_query_candidate_fingerprints_with_limit(
     let mut current = Vec::new();
     append_subset_query_fingerprint_candidates(&grouped_digests, 0, &mut current, &mut out);
     Some(out)
-}
-
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn query_params_match(
-    mode: QueryMatchMode,
-    recorded_query: Option<&str>,
-    request_query: Option<&str>,
-) -> bool {
-    match mode {
-        QueryMatchMode::Ignore => true,
-        QueryMatchMode::Exact => {
-            query_params_sorted(recorded_query) == query_params_sorted(request_query)
-        }
-        QueryMatchMode::Subset => subset_query_matches_parsed_request(
-            recorded_query,
-            &ParsedSubsetQuery::from_query(request_query),
-        ),
-    }
-}
-
-pub(crate) fn subset_query_matches_parsed_request(
-    recorded_query: Option<&str>,
-    request_query: &ParsedSubsetQuery<'_>,
-) -> bool {
-    subset_query_matches_sorted(
-        &query_params_sorted(recorded_query),
-        request_query.sorted.as_slice(),
-    )
 }
 
 pub(crate) fn subset_normalized_query_matches_parsed_request(
@@ -696,13 +625,12 @@ mod tests {
 
     use super::{
         MatchKeyError, ParsedSubsetQuery, compute_match_key,
-        normalize_stored_query_norm_to_fingerprint, normalized_query, normalized_query_fingerprint,
-        query_param_count, query_params_match, stored_query_norm_param_count,
+        normalize_stored_query_norm_to_fingerprint, normalized_query_fingerprint,
+        query_param_count, query_params_sorted, stored_query_norm_param_count,
         subset_normalized_query_matches_parsed_request,
-        subset_query_candidate_fingerprints_with_limit,
-        subset_query_candidate_normalizations_with_limit, subset_query_matches_parsed_request,
+        subset_query_candidate_fingerprints_with_limit, subset_query_matches_sorted,
     };
-    use crate::config::{QueryMatchMode, RouteMatchConfig};
+    use crate::config::RouteMatchConfig;
     use serde_json::Value;
     use serde_json_path::JsonPath;
 
@@ -713,7 +641,8 @@ mod tests {
         headers: &hyper::HeaderMap,
         body: &[u8],
     ) -> String {
-        compute_match_key(route_match, method, uri, headers, body).expect("match key should hash")
+        compute_match_key(route_match, false, method, uri, headers, body)
+            .expect("match key should hash")
     }
 
     #[test]
@@ -726,6 +655,31 @@ mod tests {
         assert_eq!(
             key(None, &method, &a, &hyper::HeaderMap::new(), body),
             key(None, &method, &b, &hyper::HeaderMap::new(), body)
+        );
+    }
+
+    #[test]
+    fn forward_proxy_match_key_distinguishes_origins() {
+        let forward_key = |uri: &str| {
+            compute_match_key(
+                None,
+                true,
+                &hyper::Method::GET,
+                &uri.parse().unwrap(),
+                &hyper::HeaderMap::new(),
+                b"",
+            )
+            .unwrap()
+        };
+
+        let base = forward_key("http://api.example.com/v1/x");
+        assert_ne!(base, forward_key("http://other.example.com/v1/x"));
+        assert_ne!(base, forward_key("https://api.example.com/v1/x"));
+        assert_ne!(base, forward_key("http://api.example.com:8080/v1/x"));
+        assert_eq!(base, forward_key("http://API.Example.com:80/v1/x"));
+        assert_eq!(
+            forward_key("https://api.example.com/v1/x"),
+            forward_key("https://api.example.com:443/v1/x")
         );
     }
 
@@ -970,31 +924,37 @@ headers_ignore = ["Date", "X-Request-Id"]
         );
     }
 
+    /// Reference subset matcher over raw queries, used to check the fingerprint-based matchers.
+    fn subset_query_matches_parsed_request(
+        recorded_query: Option<&str>,
+        request_query: &ParsedSubsetQuery<'_>,
+    ) -> bool {
+        subset_query_matches_sorted(
+            &query_params_sorted(recorded_query),
+            request_query.sorted.as_slice(),
+        )
+    }
+
+    fn subset_matches(recorded_query: &str, request_query: &str) -> bool {
+        subset_query_matches_parsed_request(
+            Some(recorded_query),
+            &ParsedSubsetQuery::from_query(Some(request_query)),
+        )
+    }
+
     #[test]
     fn query_subset_mode_is_order_insensitive_and_allows_extras() {
-        assert!(query_params_match(
-            QueryMatchMode::Subset,
-            Some("b=2&a=1"),
-            Some("c=3&a=1&b=2")
-        ));
+        assert!(subset_matches("b=2&a=1", "c=3&a=1&b=2"));
     }
 
     #[test]
     fn query_subset_mode_respects_repeated_key_multiplicity() {
-        assert!(query_params_match(
-            QueryMatchMode::Subset,
-            Some("a=1&a=1"),
-            Some("a=1&b=2&a=1")
-        ));
-        assert!(!query_params_match(
-            QueryMatchMode::Subset,
-            Some("a=1&a=1"),
-            Some("a=1&b=2")
-        ));
+        assert!(subset_matches("a=1&a=1", "a=1&b=2&a=1"));
+        assert!(!subset_matches("a=1&a=1", "a=1&b=2"));
     }
 
     #[test]
-    fn parsed_subset_query_matcher_matches_direct_subset_api() {
+    fn parsed_subset_query_matcher_respects_presence_and_multiplicity() {
         let request_query = Some("c=3&a=1&b=2&a=1");
         let parsed = ParsedSubsetQuery::from_query(request_query);
 
@@ -1009,10 +969,6 @@ headers_ignore = ["Date", "X-Request-Id"]
         for (recorded_query, expected) in cases {
             assert_eq!(
                 subset_query_matches_parsed_request(recorded_query, &parsed),
-                expected
-            );
-            assert_eq!(
-                query_params_match(QueryMatchMode::Subset, recorded_query, request_query),
                 expected
             );
         }
@@ -1131,64 +1087,12 @@ headers_ignore = ["Date", "X-Request-Id"]
     }
 
     #[test]
-    fn normalized_query_is_sorted_and_stable() {
-        assert_eq!(normalized_query(Some("b=2&a=1&&a")), "a=&a=1&b=2");
-        assert_eq!(normalized_query(Some("a&b=2&a=1")), "a=&a=1&b=2");
-    }
-
-    #[test]
     fn normalized_query_fingerprint_obscures_raw_values() {
         let fingerprint = normalized_query_fingerprint(Some("token=secret&a=1"));
         assert!(fingerprint.starts_with("h1|"));
         assert!(!fingerprint.contains("token"));
         assert!(!fingerprint.contains("secret"));
         assert!(!fingerprint.contains("a=1"));
-    }
-
-    #[test]
-    fn subset_query_candidate_normalizations_cover_multiplicity() {
-        let mut actual =
-            subset_query_candidate_normalizations_with_limit(Some("b=2&a=1&a=1"), usize::MAX)
-                .unwrap();
-        actual.sort_unstable();
-
-        let mut expected = vec![
-            "".to_owned(),
-            "a=1".to_owned(),
-            "a=1&a=1".to_owned(),
-            "b=2".to_owned(),
-            "a=1&b=2".to_owned(),
-            "a=1&a=1&b=2".to_owned(),
-        ];
-        expected.sort_unstable();
-
-        assert_eq!(actual, expected);
-    }
-
-    #[test]
-    fn subset_query_candidate_normalizations_with_limit_returns_none_when_limit_exceeded() {
-        assert!(subset_query_candidate_normalizations_with_limit(Some("a=1&b=2&c=3"), 7).is_none());
-    }
-
-    #[test]
-    fn subset_query_candidate_normalizations_with_limit_allows_exact_limit() {
-        let mut actual =
-            subset_query_candidate_normalizations_with_limit(Some("a=1&b=2&c=3"), 8).unwrap();
-        actual.sort_unstable();
-
-        let mut expected = vec![
-            "".to_owned(),
-            "a=1".to_owned(),
-            "b=2".to_owned(),
-            "c=3".to_owned(),
-            "a=1&b=2".to_owned(),
-            "a=1&c=3".to_owned(),
-            "b=2&c=3".to_owned(),
-            "a=1&b=2&c=3".to_owned(),
-        ];
-        expected.sort_unstable();
-
-        assert_eq!(actual, expected);
     }
 
     #[test]
@@ -1300,6 +1204,7 @@ body_json = ["$.model"]
 
         let err = compute_match_key(
             Some(&route_match),
+            false,
             &hyper::Method::POST,
             &"http://example.com/api/hello".parse().unwrap(),
             &hyper::HeaderMap::new(),
@@ -1322,6 +1227,7 @@ body_json = ["$["]
 
         let err = compute_match_key(
             Some(&route_match),
+            false,
             &hyper::Method::POST,
             &"http://example.com/api/hello".parse().unwrap(),
             &hyper::HeaderMap::new(),
@@ -1345,6 +1251,7 @@ body_json = ["$.token"]
         .unwrap();
         let body_err = compute_match_key(
             Some(&route_match),
+            false,
             &hyper::Method::POST,
             &"http://example.com/api/hello".parse().unwrap(),
             &hyper::HeaderMap::new(),

@@ -81,11 +81,6 @@ pub struct LeafCertGenerator {
 }
 
 impl LeafCertGenerator {
-    pub fn from_ca_dir(ca_dir: &Path) -> anyhow::Result<Self> {
-        let paths = ca_material_paths(ca_dir);
-        Self::from_ca_files(&paths.cert_path, &paths.key_path)
-    }
-
     pub fn from_ca_files(cert_path: &Path, key_path: &Path) -> anyhow::Result<Self> {
         validate_ca_material(cert_path, key_path)?;
 

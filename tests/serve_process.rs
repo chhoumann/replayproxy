@@ -57,10 +57,16 @@ async fn spawn_websocket_upstream() -> (SocketAddr, tokio::task::JoinHandle<()>)
 
 /// Starts `replayproxy serve` and returns the child plus the proxy address it reports.
 fn spawn_serve(config_path: &std::path::Path, envs: &[(&str, &OsStr)]) -> (Child, SocketAddr) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_replayproxy"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_replayproxy"));
+    command
         .args(["serve", "--config"])
         .arg(config_path)
-        .envs(envs.iter().copied())
+        .envs(envs.iter().copied());
+    start_serve(command)
+}
+
+fn start_serve(mut command: Command) -> (Child, SocketAddr) {
+    let mut child = command
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -308,4 +314,69 @@ path_prefix = "/"
         "HTTP/2 client via MITM must reach an HTTP/1.1-only upstream: {body:?}"
     );
     assert_eq!(body.as_ref(), b"http1-upstream");
+}
+
+/// CPU time (user + system) the process has used, in clock ticks.
+#[cfg(target_os = "linux")]
+fn cpu_ticks(pid: u32) -> u64 {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+    // utime and stime are fields 14 and 15; fields after the `(comm)` one start at field 3.
+    let fields: Vec<&str> = stat
+        .rsplit_once(')')
+        .unwrap()
+        .1
+        .split_whitespace()
+        .collect();
+    fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn file_descriptor_exhaustion_does_not_spin_the_accept_loop() {
+    use std::io::{Read as _, Write as _};
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let config_path = temp_dir.path().join("replayproxy.toml");
+    fs::write(&config_path, "[proxy]\nlisten = \"127.0.0.1:0\"\n").unwrap();
+    // The proxy needs a few dozen descriptors at startup, so a limit of 64 is reached by the
+    // first connections below.
+    let mut command = Command::new("sh");
+    command
+        .args(["-c", r#"ulimit -n 64 && exec "$0" "$@""#])
+        .arg(env!("CARGO_BIN_EXE_replayproxy"))
+        .args(["serve", "--config"])
+        .arg(&config_path);
+    let (mut child, addr) = start_serve(command);
+
+    let held: Vec<std::net::TcpStream> = (0..128)
+        .map(|_| std::net::TcpStream::connect(addr).unwrap())
+        .collect();
+    std::thread::sleep(Duration::from_millis(500));
+    let before = cpu_ticks(child.id());
+    std::thread::sleep(Duration::from_secs(1));
+    let spent = cpu_ticks(child.id()) - before;
+
+    drop(held);
+    let mut stream = std::net::TcpStream::connect(addr).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    stream
+        .write_all(b"GET /after HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut response = String::new();
+    let read = stream.read_to_string(&mut response);
+    let _ = child.kill();
+    let _ = child.wait();
+
+    // Clock ticks are 1/100 s on Linux, so 20 ticks is a fifth of one core over the window.
+    assert!(
+        spent < 20,
+        "accept loop spun on EMFILE: {spent} CPU ticks in 1s with idle connections"
+    );
+    read.unwrap();
+    assert!(
+        response.starts_with("HTTP/1.1 404"),
+        "proxy should serve again once descriptors free up: {response:?}"
+    );
 }

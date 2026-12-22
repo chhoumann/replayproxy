@@ -1,167 +1,79 @@
-# replayproxy
+<p align="center">
+  <picture>
+    <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="docs/assets/hero-mobile-dark.png">
+    <source media="(max-width: 640px)" srcset="docs/assets/hero-mobile-light.png">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/hero-light.png">
+    <img src="docs/assets/hero-light.png" width="100%" alt="replayproxy: record real HTTP traffic once, replay it without the network. A 200 OK from api.example.com is recorded onto a tape and the identical 200 OK is played back from disk.">
+  </picture>
+</p>
 
-`replayproxy` is an HTTP capture-and-replay proxy for deterministic local development and testing.
+**replayproxy is an HTTP proxy that saves upstream responses to a local SQLite file and serves them back when the same request arrives.** Point your tests at it once with the network on, then run them with the network off.
 
-It sits between your client and upstream APIs, stores responses in SQLite, and can replay them later by request match key.
-
-## Why replayproxy
-
-- Record once, replay many times without calling upstream services.
-- Isolate recordings by session (cassette-like workflow).
-- Redact secrets before data is persisted.
-- Switch runtime mode/session from CLI or admin API.
-- Support reverse-proxy and forward-proxy (including HTTPS MITM) workflows.
-
-## Architecture
-
-```text
-Client traffic
-    |
-    v
-+---------------------+        +-------------------------------+
-| replayproxy listener| -----> | Route match + mode resolution |
-+---------------------+        +-------------------------------+
-                                          |         |
-                                          |         +--> Upstream HTTP(S)
-                                          |
-                                          +--> SQLite session storage
-
-Admin client (CLI/curl)
-    |
-    v
-+---------------------+
-| admin listener      | --> status, mode override, session activation, reload, metrics
-+---------------------+
+```bash
+replayproxy serve            # proxy on :8080, recording
+curl localhost:8080/zen      # answered by api.github.com, saved to disk
+replayproxy mode set replay  # run the curl again: answered from disk
 ```
 
-Runtime mode resolution is:
+The config file is 12 lines: see [Quickstart](#quickstart).
 
-1. `routes[].mode` (if set)
-2. `proxy.mode` (if set)
-3. fallback `passthrough-cache` (also accepted as `hybrid`)
+## Why
+
+- **Flaky network tests.** In replay mode the upstream's rate limits, outages and latency cannot fail your build.
+- **Slow or costly calls.** Pay for an LLM completion or a slow report once, then replay it on every run.
+- **Drifting fixtures.** Recordings come from the real API, headers and trailers included. Nobody writes the JSON by hand.
+- **Unexpected requests.** A request that was never recorded returns `502 Gateway Not Recorded`, not a quiet live call.
+
+It works with any language, because the only thing you change is a base URL or `HTTP_PROXY`. HTTP, streaming responses, WebSocket and gRPC are supported.
+
+## How it works
+
+<p>
+<picture>
+  <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="docs/assets/architecture-mobile-dark.png">
+  <source media="(max-width: 640px)" srcset="docs/assets/architecture-mobile-light.png">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-light.png">
+  <img src="docs/assets/architecture-light.png" width="100%" alt="Record: a request passes through replayproxy to the upstream API, its match key is hashed, and the response is redacted and written to the session's recordings.db. Replay: the same request is hashed by the same rules, the newest match is read from recordings.db, and the upstream is not contacted. No match returns 502 Gateway Not Recorded.">
+</picture>
+</p>
+
+| Mode | Request matches a recording | No match |
+| --- | --- | --- |
+| `record` | Calls the upstream and saves a new recording | Calls the upstream and saves a recording |
+| `replay` | Answers from disk | `502`, or calls the upstream if `cache_miss = "forward"` |
+| `passthrough-cache` (default, alias `hybrid`) | Answers from disk | Calls the upstream and saves a recording |
+
+The mode for a request is the first of these that is set: the runtime override from `mode set`, then `routes[].mode`, then `proxy.mode`, then `passthrough-cache`.
+
+## See it run
+
+One request recorded, the upstream killed, then the same request again. The output is from a real run.
+
+<p>
+<picture>
+  <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="docs/assets/specimen-mobile-dark.png">
+  <source media="(max-width: 640px)" srcset="docs/assets/specimen-mobile-light.png">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/specimen-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/specimen-light.png">
+  <img src="docs/assets/specimen-light.png" width="100%" alt="Terminal session. In record mode, curl gets a 200 OK and replayproxy recording list shows the api_key query parameter stored as REDACTED. After replayproxy mode set replay and with the upstream process killed, the same curl returns the same bytes including the same Date header, and a request that was never recorded returns Gateway Not Recorded.">
+</picture>
+</p>
 
 ## Install
 
-Prebuilt Linux and macOS binaries (amd64 and arm64) with `SHA256SUMS` are attached to each
-[GitHub Release](https://github.com/chhoumann/replayproxy/releases). They are built with default
-features, so gRPC proto-aware matching and Lua scripting require a source build.
-
-Building from source requires Rust 1.95 or newer.
+Prebuilt Linux and macOS binaries (x86_64 and arm64) are on the [releases page](https://github.com/chhoumann/replayproxy/releases), with a `SHA256SUMS` file. To build from source you need Rust 1.95 or newer:
 
 ```bash
-# build
-cargo build --release
-
-# optional feature builds
-cargo build --release --features grpc
-cargo build --release --features scripting
-cargo build --release --features grpc,scripting
-
-# run directly
-./target/release/replayproxy --help
-
-# optional install to cargo bin dir
-cargo install --path .
-replayproxy --help
+cargo install --git https://github.com/chhoumann/replayproxy
 ```
 
-Feature notes:
+Two features are off by default and need a source build: `--features grpc` for matching on protobuf fields, and `--features scripting` for Lua hooks.
 
-- `grpc` enables proto-aware matching via `[routes.grpc]`.
-- `scripting` enables Lua hooks via `[routes.transform]`.
+## Quickstart
 
-## Bootstrap with `replayproxy init`
-
-Generate a starter config and local directory layout:
-
-```bash
-# project-local scaffold (default)
-replayproxy init
-
-# include an enabled sample route
-replayproxy init --sample-route
-
-# target a specific project root
-replayproxy init --root ./my-proxy-project
-
-# scaffold in home layout (~/.replayproxy/config.toml)
-replayproxy init --home
-
-# preview changes without writing
-replayproxy init --dry-run
-
-# overwrite existing config
-replayproxy init --force
-```
-
-Generated layout (project-local default):
-
-```text
-./replayproxy.toml
-./.replayproxy/sessions/
-./.replayproxy/ca/
-./.replayproxy/presets/
-```
-
-The generated config is valid for `replayproxy serve --config ...`; add or adjust `[[routes]]`
-for your upstream APIs.
-
-## Config discovery and examples
-
-When `--config` is omitted, replayproxy loads the first existing file from:
-
-1. `./replayproxy.toml`
-2. `~/.replayproxy/config.toml`
-
-Example configs:
-
-- [`examples/replayproxy.minimal.toml`](examples/replayproxy.minimal.toml)
-- [`examples/replayproxy.llm-redacted.toml`](examples/replayproxy.llm-redacted.toml)
-- [`examples/replayproxy.websocket.toml`](examples/replayproxy.websocket.toml)
-- [`examples/replayproxy.grpc.toml`](examples/replayproxy.grpc.toml)
-
-Lua transform examples:
-
-- [`examples/scripts/llm_on_request.lua`](examples/scripts/llm_on_request.lua)
-- [`examples/scripts/llm_on_response.lua`](examples/scripts/llm_on_response.lua)
-
-`examples/replayproxy.llm-redacted.toml` wires those files via `[routes.transform]`.
-Lua hooks require a build with scripting enabled:
-
-```bash
-cargo run --features scripting -- serve --config ./examples/replayproxy.llm-redacted.toml
-```
-
-Without an `on_response` hook, record mode forwards response data and trailers as they
-arrive. Responses larger than `proxy.max_body_bytes` still reach the client in full and
-are skipped for recording. Completed responses are saved in the background. Graceful
-shutdown waits for pending writes. If `on_record` fails, the recording is skipped.
-
-When `body_oversize = "bypass-cache"` is configured, transform hooks still default to strict
-buffering behavior for safety. To allow oversized requests/responses to bypass cache instead of
-returning `413`/`502`, set:
-
-```toml
-[routes.transform]
-oversize_behavior = "skip"
-```
-
-With `oversize_behavior = "skip"`, oversized bypassed traffic skips `on_request`/`on_response`
-hooks and is streamed upstream/downstream without recording.
-
-Without the `grpc` feature, replayproxy checks that configured proto files exist and are nonempty. It skips source compilation and syntax validation and matches opaque request bodies.
-
-Proto-aware gRPC matching via `[routes.grpc]` requires the `grpc` feature:
-
-```bash
-cargo run --features grpc -- serve --config ./replayproxy.toml
-```
-
-See [Quickstart: gRPC record then replay](#quickstart-grpc-record-then-replay) for a command-driven workflow.
-
-## Quickstart: record then replay (reverse proxy)
-
-Use this minimal config (`replayproxy.toml`):
+Save this as `replayproxy.toml`:
 
 ```toml
 [proxy]
@@ -170,181 +82,143 @@ admin_port = 8081
 mode = "record"
 
 [storage]
-path = "./.replayproxy-data"
+path = "./.replayproxy/sessions"
 active_session = "default"
 
 [[routes]]
-name = "httpbin"
 path_prefix = "/"
-upstream = "https://httpbin.org"
+upstream = "https://api.github.com"
 ```
 
-1. Start the proxy:
+Record a response, then replay it:
 
 ```bash
-replayproxy serve --config ./replayproxy.toml
+replayproxy serve                 # leave this running
+curl localhost:8080/zen           # in a second terminal
+replayproxy recording list        # the saved request, with its id and status
+replayproxy mode set replay
+curl localhost:8080/zen           # same response, no upstream call
+curl localhost:8080/not-recorded  # 502 Gateway Not Recorded
 ```
 
-2. Send a request through replayproxy:
+`replayproxy init` writes a commented starter config and creates the storage directories.
+
+### Use recordings in CI
+
+Export a session to files and commit them:
 
 ```bash
-curl -i "http://127.0.0.1:8080/get?demo=1"
+replayproxy session export default --out fixtures/default
 ```
 
-Expected: upstream success (`HTTP/1.1 200 OK`) and response body from httpbin.
-
-3. Confirm recording was stored:
+In CI, set `mode = "replay"` in the config and load the files before starting the proxy:
 
 ```bash
-replayproxy recording --config ./replayproxy.toml list
+replayproxy session create default
+replayproxy session import default --in fixtures/default
+replayproxy serve &
 ```
 
-Expected: output contains `session \`default\`` and at least one row in the `id method status uri` table.
+Export writes JSON by default, or YAML with `--format yaml`. Bodies and header values are stored as byte arrays. See the [export format](docs/session-export-format.md).
 
-4. Switch runtime mode to replay:
+## Matching
+
+By default two requests match when their method, path, query and body are equal. Query parameter order does not matter, and headers are ignored. If several recordings match, the newest one is served.
+
+Change what counts per route:
+
+```toml
+[routes.match]
+query = "ignore"                          # "exact" (default), "subset" or "ignore"
+headers = ["x-tenant"]                    # only these headers count
+body_json = ["$.model", "$.messages"]     # only these JSON fields count
+```
+
+- `headers_ignore` is the inverse of `headers`: every header counts except those listed.
+- `subset` accepts a request that carries extra query parameters beyond the recorded ones.
+- Forward-proxy routes also match on `scheme://host:port`, so the same path on two hosts is recorded separately.
+
+## Redaction
+
+Nothing is redacted until you list it. Listed values are replaced with `[REDACTED]` before a recording is written:
+
+```toml
+[defaults.redact]                         # every route; [routes.redact] adds to it
+headers = ["authorization", "cookie"]
+query_params = ["api_key"]
+body_json = ["$.customer.email"]
+```
+
+- Rules cover the request and the response. A redacted response field is also redacted when replayed.
+- Matching uses the original values, so a route can match on a header it redacts.
+- With `body_json` rules, compressed bodies are not recorded, because redaction cannot read them. replayproxy asks the upstream for an uncompressed response to avoid this.
+- `placeholder` changes the replacement text.
+
+## Commands
+
+| Command | What it does |
+| --- | --- |
+| `serve` | Start the proxy. `--active-session <name>` and `--log-level <level>` override the config |
+| `init` | Write a starter config. `--sample-route`, `--home`, `--root <dir>`, `--dry-run`, `--force` |
+| `mode show`, `mode set <mode>` | Read or change the mode of a running proxy. `--persist` also saves it to the config |
+| `session list`, `create`, `delete`, `switch` | Manage sessions. The active session cannot be deleted |
+| `session export`, `import` | Move a session to and from JSON or YAML files. Import needs an existing session |
+| `session prune <name>` | Apply the retention limits now. `--all` covers every session |
+| `recording list`, `search`, `delete <id>` | Inspect recordings, for example `recording search "POST /v1/chat body:gpt"` |
+| `ca generate`, `install`, `export` | Manage the local CA used for HTTPS interception |
+| `preset list`, `import <name>` | Copy a bundled config (`openai`, `anthropic`) to `~/.replayproxy/presets/` |
+
+`session`, `recording` and `mode` take `--config <path>` before the subcommand: `replayproxy mode --config ./other.toml show`. Without it, replayproxy reads `./replayproxy.toml`, then `~/.replayproxy/config.toml`. `mode` and `session switch` talk to the admin port, which `--admin-addr` overrides.
+
+## Configuration
+
+Working examples: [minimal](examples/replayproxy.minimal.toml), [LLM with redaction and Lua](examples/replayproxy.llm-redacted.toml), [WebSocket](examples/replayproxy.websocket.toml), [gRPC](examples/replayproxy.grpc.toml).
+
+<details>
+<summary><b>Route options</b></summary>
+
+Each `[[routes]]` entry needs exactly one of `path_prefix`, `path_exact` or `path_regex`.
+
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `upstream` | none | Scheme and host to forward to. Leave it out for a forward-proxy route |
+| `mode` | `proxy.mode` | `record`, `replay` or `passthrough-cache` |
+| `cache_miss` | `"error"` | In replay mode, `"error"` returns `502` and `"forward"` calls the upstream |
+| `body_oversize` | `"error"` | `"error"` answers `413` to requests over `max_body_bytes`. `"bypass-cache"` streams them through unrecorded |
+| `streaming.preserve_timing` | `false` | Replay response chunks with their recorded delays |
+| `websocket.recording_mode` | `"bidirectional"` | `"server-only"` skips checking client frames during replay |
+| `grpc.proto_files`, `grpc.match_fields` | none | Match on protobuf fields. Needs `--features grpc` |
+| `rate_limit.requests_per_second` | none | Queue upstream calls in record mode, answer `429` in replay mode |
+| `transform.on_request`, `on_response`, `on_record`, `on_replay` | none | Lua hooks. Need `--features scripting` |
+
+</details>
+
+<details>
+<summary><b>Storage and retention</b></summary>
+
+Each session is one SQLite database at `<storage.path>/<session>/recordings.db`.
+
+| Key in `[storage]` | Meaning |
+| --- | --- |
+| `max_recordings` | Keep only the newest N recordings per session |
+| `max_age_days` or `max_age_hours` | Drop older recordings. Set one, not both |
+| `retention_prune_interval_ms` | How often `serve` prunes in the background. Default is one hour |
+
+Limits apply on every write and import. Background pruning runs only while `serve` is running.
+
+`proxy.max_body_bytes` (default 1 MiB) caps what is recorded. Larger requests are rejected with `413` unless the route sets `body_oversize = "bypass-cache"`. Larger responses still reach the client in full and are not saved, unless the route has an `on_response` hook.
+
+</details>
+
+<details>
+<summary><b>Forward proxy and HTTPS interception</b></summary>
+
+Leave `upstream` out of a route to use replayproxy through `HTTP_PROXY` and `HTTPS_PROXY`. To record HTTPS traffic it has to decrypt it with a local CA:
 
 ```bash
-replayproxy mode --config ./replayproxy.toml set replay --admin-addr 127.0.0.1:8081
+replayproxy ca generate      # writes ~/.replayproxy/ca/cert.pem and key.pem
+replayproxy ca install       # adds it to the system trust store, or prints the manual command
 ```
-
-Expected: output like `set runtime mode override via admin 127.0.0.1:8081: \`replay\``.
-
-5. Send the same request again:
-
-```bash
-curl -i "http://127.0.0.1:8080/get?demo=1"
-```
-
-Expected: same response served from local storage (no upstream call).
-
-6. Send a request you did not record:
-
-```bash
-curl -i "http://127.0.0.1:8080/get?not-recorded=1"
-```
-
-Expected in replay mode: `502` with JSON body including `error`, `route`, `session`, and `match_key`.
-
-## Quickstart: WebSocket record then replay
-
-This flow uses [`examples/replayproxy.websocket.toml`](examples/replayproxy.websocket.toml) and `websocat`.
-
-1. Start your WebSocket upstream at `127.0.0.1:9001`, then run replayproxy:
-
-```bash
-replayproxy serve --config ./examples/replayproxy.websocket.toml
-```
-
-2. Connect through replayproxy in record mode and send frames:
-
-```bash
-websocat ws://127.0.0.1:8080/ws/echo
-```
-
-3. Confirm recording state, then switch to replay mode:
-
-```bash
-replayproxy recording --config ./examples/replayproxy.websocket.toml list
-replayproxy mode --config ./examples/replayproxy.websocket.toml set replay --admin-addr 127.0.0.1:8081
-```
-
-4. Re-run the same WebSocket flow:
-
-```bash
-websocat ws://127.0.0.1:8080/ws/echo
-```
-
-Expected: replay serves recorded frames from local storage. In `bidirectional` mode, client frame order/type/payload must match the original recording.
-
-## Quickstart: gRPC record then replay
-
-This flow uses [`examples/replayproxy.grpc.toml`](examples/replayproxy.grpc.toml), a local gRPC upstream on `127.0.0.1:50051`, and `grpcurl`.
-
-1. Start replayproxy with gRPC feature support:
-
-```bash
-cargo run --features grpc -- serve --config ./examples/replayproxy.grpc.toml
-```
-
-2. Record one request:
-
-```bash
-grpcurl -plaintext \
-  -import-path ./examples/protos \
-  -proto inference.proto \
-  -d '{"model_name":"model-a","input_text":"hello world","trace_id":"trace-a"}' \
-  127.0.0.1:8080 inference.InferenceService/Predict
-```
-
-3. Switch to replay mode:
-
-```bash
-replayproxy mode --config ./examples/replayproxy.grpc.toml set replay --admin-addr 127.0.0.1:8081
-```
-
-4. Replay hit (same gRPC `match_fields`, different non-match field):
-
-```bash
-grpcurl -plaintext \
-  -import-path ./examples/protos \
-  -proto inference.proto \
-  -d '{"model_name":"model-a","input_text":"hello world","trace_id":"trace-b"}' \
-  127.0.0.1:8080 inference.InferenceService/Predict
-```
-
-5. Replay miss (change a configured gRPC `match_field`):
-
-```bash
-grpcurl -plaintext \
-  -import-path ./examples/protos \
-  -proto inference.proto \
-  -d '{"model_name":"model-a","input_text":"different prompt","trace_id":"trace-c"}' \
-  127.0.0.1:8080 inference.InferenceService/Predict
-```
-
-Expected: replay hit is served from storage; replay miss returns `502 Gateway Not Recorded` unless `cache_miss = "forward"`.
-
-## Reverse proxy vs forward proxy
-
-Reverse proxy route (set `upstream`):
-
-- Incoming request path/query is forwarded to the configured upstream host.
-- Good for local endpoint remapping like `/api/* -> https://service.example`.
-
-Forward proxy route (omit `upstream`):
-
-- Client sends absolute-form URLs (and optionally CONNECT for HTTPS).
-- Route should use `path_prefix = "/"` so CONNECT/absolute-form requests match.
-- Good for tooling that supports `HTTP_PROXY` / `HTTPS_PROXY`.
-
-## Forward proxy with HTTPS MITM (macOS/Linux)
-
-1. Generate CA material:
-
-```bash
-replayproxy ca generate
-```
-
-Default output:
-
-- `~/.replayproxy/ca/cert.pem`
-- `~/.replayproxy/ca/key.pem`
-
-2. Install trust (best effort):
-
-```bash
-replayproxy ca install
-```
-
-If automatic install does not complete, run the manual command printed by replayproxy.
-
-3. Export CA cert for manual trust installation (optional):
-
-```bash
-replayproxy ca export --out ./replayproxy-ca-cert.pem
-```
-
-4. Configure forward proxy + TLS interception:
 
 ```toml
 [proxy]
@@ -357,250 +231,98 @@ ca_cert = "~/.replayproxy/ca/cert.pem"
 ca_key = "~/.replayproxy/ca/key.pem"
 
 [storage]
-path = "./.replayproxy-data"
-active_session = "default"
+path = "./.replayproxy/sessions"
 
 [[routes]]
-name = "forward-all"
 path_prefix = "/"
 ```
 
-5. Start proxy and route client traffic:
-
 ```bash
-replayproxy serve --config ./replayproxy.toml
-export HTTP_PROXY=http://127.0.0.1:8080
-export HTTPS_PROXY=http://127.0.0.1:8080
+export HTTP_PROXY=http://127.0.0.1:8080 HTTPS_PROXY=http://127.0.0.1:8080
 curl https://example.com/
 ```
 
-Notes:
+Without `[proxy.tls]`, HTTPS connections are tunneled untouched and not recorded.
 
-- Without `[proxy.tls].enabled = true`, CONNECT is tunneled raw (no HTTPS body visibility).
-- If `ca_cert` and `ca_key` point to missing default filenames (`cert.pem`/`key.pem`), startup can auto-generate CA material.
+</details>
 
-## Session and recording operations
+<details>
+<summary><b>WebSocket</b></summary>
 
-Session commands:
-
-```bash
-replayproxy session --config ./replayproxy.toml list
-replayproxy session --config ./replayproxy.toml create test-session
-replayproxy session --config ./replayproxy.toml switch test-session --admin-addr 127.0.0.1:8081
-replayproxy session --config ./replayproxy.toml prune test-session
-replayproxy session --config ./replayproxy.toml prune --all
-replayproxy session --config ./replayproxy.toml delete old-session
-```
-
-Export/import:
+With a WebSocket server on `127.0.0.1:9001`:
 
 ```bash
-replayproxy session --config ./replayproxy.toml export default --format yaml --out ./exports/default
-replayproxy session --config ./replayproxy.toml import recovered --in ./exports/default
+replayproxy serve --config ./examples/replayproxy.websocket.toml
+websocat ws://127.0.0.1:8080/ws/echo
+replayproxy mode --config ./examples/replayproxy.websocket.toml set replay
+websocat ws://127.0.0.1:8080/ws/echo
 ```
 
-Recording commands:
+In `bidirectional` mode the client must send the recorded frames in the same order, or the socket closes with a policy error. Use `server-only` when client payloads vary between runs.
+
+</details>
+
+<details>
+<summary><b>gRPC</b></summary>
+
+`grpc.match_fields` picks the protobuf fields that count, so a changing trace id does not cause a miss. The example config matches on `model_name` and `input_text`. With a gRPC server on `127.0.0.1:50051`:
 
 ```bash
-replayproxy recording --config ./replayproxy.toml list
-replayproxy recording --config ./replayproxy.toml search "POST /v1/chat body:gpt"
-replayproxy recording --config ./replayproxy.toml delete 42
+cargo run --features grpc -- serve --config ./examples/replayproxy.grpc.toml
+
+grpcurl -plaintext -import-path ./examples/protos -proto inference.proto \
+  -d '{"model_name":"model-a","input_text":"hello world","trace_id":"trace-a"}' \
+  127.0.0.1:8080 inference.InferenceService/Predict
 ```
 
-Operational notes:
+Proto paths are resolved relative to the config file. Without the `grpc` feature, the whole request body has to match.
 
-- `session` and `recording` commands require `[storage].path`.
-- Session names are validated; path traversal and empty/invalid names are rejected.
-- Active session cannot be deleted.
-- Optional `storage.max_recordings = <N>` keeps only the newest `N` recordings per session by evicting oldest rows during writes/imports.
-- Optional `storage.max_age_days = <N>` or `storage.max_age_hours = <N>` prunes recordings older than that window during writes/imports (`max_age_days` and `max_age_hours` are mutually exclusive).
-- When `storage.max_recordings` or `storage.max_age_*` is configured, `replayproxy serve` runs background retention pruning across sessions every hour by default.
-- Optional `storage.retention_prune_interval_ms = <N>` overrides that background pruning interval in milliseconds.
-- Use `replayproxy session ... prune <name>` (single session) or `replayproxy session ... prune --all` (all sessions) to force retention pruning immediately for low-write or idle sessions and report deleted counts.
+</details>
 
-## Admin API and runtime operations
+<details>
+<summary><b>Lua hooks</b></summary>
 
-`replayproxy serve` shuts down gracefully on Ctrl-C or `SIGTERM` (for example `docker stop` or a
-service manager), persisting in-flight WebSocket recordings before it exits.
-
-Enable admin listener in config:
-
-```toml
-[proxy]
-listen = "127.0.0.1:8080"
-admin_port = 8081
-# optional: admin_bind = "0.0.0.0"
-# optional: admin_api_token = "replace-with-strong-secret"
-```
-
-Security behavior:
-
-- If `admin_bind` is omitted, admin binds to loopback.
-- If `admin_api_token` is set, all admin endpoints (including `/metrics`) require header:
-  - `x-replayproxy-admin-token: <token>`
-- `admin_api_token` is read at process start. `/_admin/config/reload` does not rotate admin auth tokens; restart the process to apply token changes.
-
-Core endpoints:
-
-- `GET /_admin/status`
-- `GET|POST /_admin/mode`
-- `POST /_admin/config/reload`
-- `GET|POST /_admin/sessions`
-- `POST /_admin/sessions/:name/activate`
-- `GET|DELETE /_admin/sessions/:name/recordings/:id`
-- `GET /_admin/sessions/:name/recordings`
-- `POST /_admin/sessions/:name/export`
-- `POST /_admin/sessions/:name/import`
-- `POST /_admin/sessions/:name/prune`
-- `DELETE /_admin/sessions/:name`
-- `GET /metrics` (only when `[metrics].enabled = true`)
-
-Mode workflow from CLI:
+[`on_request`](examples/scripts/llm_on_request.lua) and [`on_response`](examples/scripts/llm_on_response.lua) examples are wired up in the LLM config:
 
 ```bash
-replayproxy mode --config ./replayproxy.toml show --admin-addr 127.0.0.1:8081
-replayproxy mode --config ./replayproxy.toml set replay --admin-addr 127.0.0.1:8081
-replayproxy mode --config ./replayproxy.toml set record --admin-addr 127.0.0.1:8081 --persist
-replayproxy mode --config ./replayproxy.toml set hybrid --admin-addr 127.0.0.1:8081
+cargo run --features scripting -- serve --config ./examples/replayproxy.llm-redacted.toml
 ```
 
-`mode set --persist` updates `proxy.mode` in the loaded config file.
+A route with hooks rejects oversized bodies by default, even with `body_oversize = "bypass-cache"`. Set `oversize_behavior = "skip"` under `[routes.transform]` to stream them past the hooks unrecorded. If `on_record` fails, the recording is skipped.
 
-## Matching, redaction, and replay miss behavior
+</details>
 
-Matching:
+<details>
+<summary><b>Admin API and metrics</b></summary>
 
-- Match key is built from normalized method/path/query/headers/body rules.
-- Forward-proxy routes (no `upstream`) also match on the target `scheme://host:port`, so the same path on two hosts records and replays separately. Forward-proxy recordings made before this rule replay as misses and need to be recorded again.
-- Query mode `subset` excludes query from hash and resolves candidates at lookup time.
-- Recording lookup is latest-match wins.
+Set `proxy.admin_port` to enable it. It binds to loopback unless you set `admin_bind`. With `admin_api_token` set, every endpoint needs an `x-replayproxy-admin-token` header, which the CLI sends for you.
 
-Redaction:
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /_admin/status` | Uptime, active session and counters |
+| `GET`, `POST /_admin/mode` | Read or set the runtime mode |
+| `POST /_admin/config/reload` | Reload the config. File changes also reload it automatically |
+| `GET`, `POST /_admin/sessions` | List or create sessions |
+| `DELETE /_admin/sessions/:name` | Delete a session |
+| `POST /_admin/sessions/:name/activate` | Switch session. Also `/export`, `/import` and `/prune` |
+| `GET /_admin/sessions/:name/recordings` | List recordings |
+| `GET`, `DELETE /_admin/sessions/:name/recordings/:id` | Read or delete one recording |
+| `GET /metrics` | Prometheus metrics, when `[metrics] enabled = true` |
 
-- Redaction runs before persistence.
-- Supports header, query-parameter, and JSONPath body redaction.
-- Matching still uses pre-redaction request values.
-- With `body_json` redaction, recorded upstream requests ask for `Accept-Encoding: identity`, and a request or response that is still content-encoded (gzip, br, ...) is not recorded, because redaction cannot read inside it.
-- Internal subset-query lookup metadata is persisted as hashed query-parameter fingerprints.
+A new `admin_api_token` takes effect after a restart, not on reload.
 
-Replay miss behavior:
-
-- Default in `replay` mode is `cache_miss = "error"` -> `502 Gateway Not Recorded`.
-- Set `cache_miss = "forward"` on a route to forward upstream instead of returning `502`.
-
-## Metrics and observability
-
-When enabled:
-
-```toml
-[metrics]
-enabled = true
-```
-
-`GET /metrics` exposes Prometheus text metrics, including:
-
-- request totals
-- cache hit/miss totals
-- upstream/replay latency histograms
-- active connections
-- active-session recording totals
-
-`GET /_admin/status` returns runtime state (`uptime_ms`, `active_session`, listener addresses, route count, and counters).
-
-## Presets
-
-Bundled presets:
-
-- `openai`
-- `anthropic`
-
-Commands:
-
-```bash
-replayproxy preset list
-replayproxy preset import openai
-```
-
-Import behavior is copy-only:
-
-- writes `~/.replayproxy/presets/<name>.toml`
-- overwrites existing file at that path
-- does not merge into your active project config
+</details>
 
 ## Troubleshooting
 
-### `502 Gateway Not Recorded`
+**`502 Gateway Not Recorded`.** The body names the route, session and match key. Check that the active session is the one you recorded into (`replayproxy session list`), that the request is in it (`replayproxy recording search "GET /path"`), and that the route's match rules leave out values that change on every run.
 
-Checks:
+**A response arrives but is not recorded.** Run `replayproxy recording list` after recording. Known cause: some HTTP/2 upstreams that send a `Content-Length` header are proxied correctly but not saved when the client uses HTTP/1.1. Bodies over `max_body_bytes` are also skipped.
 
-```bash
-replayproxy mode --config ./replayproxy.toml show --admin-addr 127.0.0.1:8081
-replayproxy recording --config ./replayproxy.toml list
-replayproxy recording --config ./replayproxy.toml search "GET /get"
-curl -sS http://127.0.0.1:8081/_admin/status
-```
+**`mode` or `session switch` cannot connect.** Set `proxy.admin_port`, or pass `--admin-addr`.
 
-Common fixes:
+**Config reload returns `409`.** The proxy was started without a config file path to reload from.
 
-- Seed recordings first in `record` or `hybrid` (`passthrough-cache`) mode.
-- Confirm active session is the one you expect.
-- Confirm route match settings (method/path/query/headers/body) still match the traffic.
-- Use `cache_miss = "forward"` if replay misses should fall back upstream.
+## More
 
-### `mode` or `session switch` commands fail
-
-- Ensure admin listener is enabled via `proxy.admin_port` or pass explicit `--admin-addr`.
-- If `admin_api_token` is configured, ensure the loaded config has the matching token (CLI admin calls forward it automatically).
-- `mode set --persist` requires a config file path source.
-
-### gRPC proto-aware matching not taking effect
-
-- Build/run replayproxy with `--features grpc` when using `[routes.grpc].match_fields`.
-- Without the `grpc` feature, replayproxy falls back to opaque request-body matching, which can cause unexpected replay misses.
-- `routes.grpc.match_fields` requires at least one `routes.grpc.proto_files` entry, and proto paths are resolved relative to the config file.
-- Ensure the client sends gRPC content types (`application/grpc` or `application/grpc+...`) and that `path_prefix` matches your service path.
-
-### WebSocket replay closes with mismatch
-
-- In replay mode with `recording_mode = "bidirectional"`, client frames must match the recorded order, type, and payload.
-- On mismatch, replayproxy closes the socket with a WebSocket policy close frame and mismatch reason.
-- Use `recording_mode = "server-only"` when client payloads are nondeterministic and should not be enforced in replay.
-- If you get `502 Gateway Not Recorded` before upgrade, verify mode/session and recording presence:
-
-```bash
-replayproxy mode --config ./examples/replayproxy.websocket.toml show --admin-addr 127.0.0.1:8081
-replayproxy recording --config ./examples/replayproxy.websocket.toml search "/ws/echo"
-```
-
-### CA/TLS issues
-
-- Generate CA first: `replayproxy ca generate`.
-- Install trust: `replayproxy ca install` (or run manual instructions shown).
-- Verify CA files:
-
-```bash
-ls -l ~/.replayproxy/ca/cert.pem ~/.replayproxy/ca/key.pem
-```
-
-### Config reload not applied
-
-```bash
-curl -sS -X POST http://127.0.0.1:8081/_admin/config/reload
-```
-
-- `409 config reload unavailable` means replayproxy does not have a config source path.
-- Default builds include file-watch reload with debounce; multiple rapid edits may coalesce.
-- `200` reload responses include `restart_required` and `reload_hints`; if `proxy.admin_api_token` changed, reload reports restart required and keeps the existing runtime token until restart.
-
-## Known limitations (current)
-
-- gRPC proto-aware matching (`routes.grpc.match_fields`) requires a build with `--features grpc`; without it, matching falls back to opaque request-body behavior.
-- Background retention pruning runs only while `replayproxy serve` is running; for offline maintenance use `replayproxy session ... prune --all`, `replayproxy session ... prune <name>`, or `POST /_admin/sessions/:name/prune`.
-- Query `subset` matching fallback uses a per-param inverted index, but extremely broad buckets can still trigger additional candidate scanning.
-
-## Additional docs
-
-- [`docs/session-export-format.md`](docs/session-export-format.md)
-- [`docs/live-api-validation.md`](docs/live-api-validation.md)
-- [`docs/performance.md`](docs/performance.md)
-- [`RELEASE_POLICY.md`](RELEASE_POLICY.md)
+[Export format](docs/session-export-format.md), [performance harness](docs/performance.md), [live API validation](docs/live-api-validation.md), [release policy](RELEASE_POLICY.md), [specification](SPEC.md)

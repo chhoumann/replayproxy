@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="replayproxy">
+  <style>
+    .wire { stroke: #111827 } .rec { fill: #BE123C } .play { fill: #0369A1 }
+    @media (prefers-color-scheme: dark) { .wire { stroke: #E6EDF3 } .rec { fill: #F43F5E } .play { fill: #38BDF8 } }
+  </style>
+  <path class="wire" fill="none" stroke-width="7" d="M5 32V20.5a13.5 13.5 0 0 1 27 0v23a13.5 13.5 0 0 0 27 0V32"/>
+  <circle class="rec" cx="18.5" cy="20.5" r="6.6"/>
+  <path class="play" d="M42.2 37.3 53 43.5l-10.8 6.2z"/>
+</svg>

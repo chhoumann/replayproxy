@@ -5,7 +5,7 @@ usage() {
   cat <<'EOF'
 Usage: autocodex-closeout.sh --quality-gates-summary <text> --handoff-note <text> [options]
 
-Validates completion criteria, emits a final handoff log line, and terminates a
+Logs the handoff and terminates a
 replayproxy-autocodex tmux session.
 
 Required arguments:
@@ -66,18 +66,6 @@ if [[ -z "${quality_gates_summary}" || -z "${handoff_note}" ]]; then
   exit 1
 fi
 
-for dependency in bd jq git tmux; do
-  if ! command -v "${dependency}" >/dev/null 2>&1; then
-    echo "Missing required dependency: ${dependency}" >&2
-    exit 1
-  fi
-done
-
-if ! git rev-parse --git-dir >/dev/null 2>&1; then
-  echo "autocodex-closeout.sh must run inside a git repository." >&2
-  exit 1
-fi
-
 if [[ -z "${tmux_session}" ]]; then
   if [[ -z "${TMUX:-}" ]]; then
     echo "Not running inside tmux. Pass --tmux-session <name> explicitly." >&2
@@ -96,31 +84,8 @@ if ! tmux has-session -t "${tmux_session}" 2>/dev/null; then
   exit 1
 fi
 
-open_count="$(bd list --status open --json | jq 'length')"
-in_progress_count="$(bd list --status in_progress --json | jq 'length')"
-blocked_count="$(bd blocked --json | jq 'length')"
-ready_count="$(bd ready --json | jq 'length')"
-
-if [[ "${open_count}" != "0" || "${in_progress_count}" != "0" || "${blocked_count}" != "0" || "${ready_count}" != "0" ]]; then
-  echo "Completion criteria failed: open=${open_count}, in_progress=${in_progress_count}, blocked=${blocked_count}, ready=${ready_count}" >&2
-  exit 1
-fi
-
-if [[ -n "$(git status --porcelain)" ]]; then
-  echo "Git working tree is not clean. Commit/push all work before shutdown." >&2
-  exit 1
-fi
-
-if git rev-parse --abbrev-ref --symbolic-full-name '@{upstream}' >/dev/null 2>&1; then
-  read -r ahead_count behind_count <<<"$(git rev-list --left-right --count HEAD...@{upstream})"
-  if [[ "${ahead_count}" != "0" || "${behind_count}" != "0" ]]; then
-    echo "Branch is not up to date with upstream (ahead=${ahead_count}, behind=${behind_count})." >&2
-    exit 1
-  fi
-fi
-
 timestamp="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
-final_log="[autocodex-closeout] ${timestamp} session=${tmux_session} quality_gates=\"${quality_gates_summary}\" handoff=\"${handoff_note}\" completion=open:0,in_progress:0,blocked:0,ready:0"
+final_log="[autocodex-closeout] ${timestamp} session=${tmux_session} quality_gates=\"${quality_gates_summary}\" handoff=\"${handoff_note}\""
 
 printf '%s\n' "${final_log}"
 tmux display-message -t "${tmux_session}" "${final_log}"

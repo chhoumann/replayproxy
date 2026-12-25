@@ -197,6 +197,8 @@ replayproxy preset list
 replayproxy preset import openai
 ```
 
+`recording list` and `recording search` return all matches by default. Use `--limit` and `--offset` to request a page. The admin recordings endpoint accepts the same parameters as `limit` and `offset` and returns `"limit": null` when omitted.
+
 Add `--help` to any command for its flags. Commands read `./replayproxy.toml`, then `~/.replayproxy/config.toml`. To use another file, pass `--config` right after the command group, as in `replayproxy mode --config dev.toml show`.
 
 ## Configuration
@@ -254,13 +256,13 @@ path = "./.replayproxy/sessions"
 max_recordings = 500
 # Or max_age_hours, but not both
 max_age_days = 30
-# Background pruning, default one hour
+# Optional background pruning interval in milliseconds
 retention_prune_interval_ms = 3600000
 ```
 
-Limits apply on every write and import. Background pruning runs only while `serve` is running.
+Limits apply on every write and import. To prune idle sessions, set `retention_prune_interval_ms` while running `serve` or run `replayproxy session prune --all`. SQLite writers wait for competing locks to clear.
 
-`proxy.max_body_bytes` (default 1 MiB) caps what is recorded. Larger responses still reach the client in full and are not saved, unless the route has an `on_response` hook.
+Bodies have no size cap by default. Set `proxy.max_body_bytes` to bound request buffering and response capture, especially when handling untrusted traffic. The `serve --max-body-bytes` flag overrides the config across reloads. Zero disables the cap. By default, oversized requests return 413. Larger responses still reach the client in full and are not saved, unless the route has an `on_response` hook.
 
 </details>
 
@@ -368,13 +370,16 @@ cargo run --features grpc -- serve \
 ```toml
 [routes.transform]
 on_request = "scripts/llm_on_request.lua"
+# Optional per-hook execution and Lua heap budgets
+timeout_ms = 250
+memory_limit_bytes = 33554432
 # Default "reject". "skip" streams large
 # bodies past the hooks, unrecorded, when
 # body_oversize = "bypass-cache"
 oversize_behavior = "skip"
 ```
 
-If `on_record` fails, the recording is skipped.
+Each hook runs in a fresh sandbox. Omit a budget or set it to zero to leave that resource unrestricted. Without a timeout a runaway hook can block shutdown, and without a heap budget a script can exhaust memory. If `on_record` fails, the recording is skipped.
 
 </details>
 
@@ -403,7 +408,7 @@ DELETE /_admin/sessions/:name/recordings/:id
 GET    /metrics
 ```
 
-`/metrics` serves Prometheus metrics when `[metrics]` has `enabled = true`. Config file changes reload automatically.
+`/metrics` serves Prometheus metrics when `[metrics]` has `enabled = true`. Recording counts are read from SQLite on each scrape and status request. Config file changes reload automatically.
 
 </details>
 

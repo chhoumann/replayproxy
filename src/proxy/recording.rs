@@ -11,9 +11,9 @@ use hyper::body::{Body, Bytes, Frame, Incoming};
 use tokio_util::task::TaskTracker;
 
 use super::{
-    FinalRecording, ProxyBody, ProxyRoute, Recording, RedactConfig, ResponseChunk, RuntimeStatus,
-    Storage, boxed_incoming, header_map_to_vec, redact_recording_body_json,
-    redact_recording_headers, redact_recording_request_uri,
+    FinalRecording, ProxyBody, ProxyRoute, Recording, RedactConfig, ResponseChunk, Storage,
+    boxed_incoming, header_map_to_vec, redact_recording_body_json, redact_recording_headers,
+    redact_recording_request_uri,
 };
 
 pub(super) struct RecordingDraft {
@@ -87,7 +87,6 @@ pub(super) struct Capture {
     pub draft: RecordingDraft,
     pub route: Arc<ProxyRoute>,
     pub storage: Storage,
-    pub status: Arc<RuntimeStatus>,
 }
 
 impl Capture {
@@ -103,20 +102,6 @@ impl Capture {
     async fn commit(self) -> anyhow::Result<()> {
         let finalized = self.draft.finalize(&self.route).await?;
         self.storage.insert_final(finalized).await?;
-        let session = self
-            .status
-            .session_runtime
-            .read()
-            .unwrap_or_else(|err| err.into_inner());
-        if session
-            .storage
-            .as_ref()
-            .is_some_and(|active| active.db_path() == self.storage.db_path())
-        {
-            self.status.increment_active_session_recordings_total();
-        } else {
-            self.status.invalidate_recordings_totals_cache();
-        }
         Ok(())
     }
 }

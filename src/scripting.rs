@@ -11,8 +11,15 @@ use hyper::{
 use mlua::{Function, Lua, LuaString, Table, Value, VmState};
 
 pub const TRANSFORM_FUNCTION_NAME: &str = "transform";
-const LUA_SCRIPT_TIMEOUT: Duration = Duration::from_millis(50);
-const LUA_SCRIPT_MEMORY_LIMIT_BYTES: usize = 16 * 1024 * 1024;
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Script<'a> {
+    pub label: &'a str,
+    pub source: &'a str,
+    pub timeout_ms: u64,
+    pub memory_limit_bytes: usize,
+}
+
 const DISABLED_SCRIPT_GLOBALS: &[&str] = &["require", "os", "dofile", "loadfile"];
 
 #[derive(Clone, Copy)]
@@ -97,11 +104,26 @@ pub fn run_on_request_script(
     script_source: &str,
     request: &mut ScriptRequest,
 ) -> anyhow::Result<()> {
+    run_on_request_with_options(
+        route_ref,
+        Script {
+            label: script_label,
+            source: script_source,
+            ..Script::default()
+        },
+        request,
+    )
+}
+
+pub(crate) fn run_on_request_with_options(
+    route_ref: &str,
+    script: Script<'_>,
+    request: &mut ScriptRequest,
+) -> anyhow::Result<()> {
     let transformed = run_message_script(
         route_ref,
         ON_REQUEST_HOOK,
-        script_label,
-        script_source,
+        script,
         request,
         request_to_lua_table,
         request_from_lua_table,
@@ -116,11 +138,26 @@ pub fn run_on_response_script(
     script_source: &str,
     response: &mut ScriptResponse,
 ) -> anyhow::Result<()> {
+    run_on_response_with_options(
+        route_ref,
+        Script {
+            label: script_label,
+            source: script_source,
+            ..Script::default()
+        },
+        response,
+    )
+}
+
+pub(crate) fn run_on_response_with_options(
+    route_ref: &str,
+    script: Script<'_>,
+    response: &mut ScriptResponse,
+) -> anyhow::Result<()> {
     let transformed = run_message_script(
         route_ref,
         ON_RESPONSE_HOOK,
-        script_label,
-        script_source,
+        script,
         response,
         response_to_lua_table,
         response_from_lua_table,
@@ -135,11 +172,26 @@ pub fn run_on_record_script(
     script_source: &str,
     recording: &mut ScriptRecording,
 ) -> anyhow::Result<()> {
+    run_on_record_with_options(
+        route_ref,
+        Script {
+            label: script_label,
+            source: script_source,
+            ..Script::default()
+        },
+        recording,
+    )
+}
+
+pub(crate) fn run_on_record_with_options(
+    route_ref: &str,
+    script: Script<'_>,
+    recording: &mut ScriptRecording,
+) -> anyhow::Result<()> {
     let transformed = run_message_script(
         route_ref,
         ON_RECORD_HOOK,
-        script_label,
-        script_source,
+        script,
         recording,
         recording_to_lua_table,
         recording_from_lua_table,
@@ -154,11 +206,26 @@ pub fn run_on_replay_script(
     script_source: &str,
     response: &mut ScriptResponse,
 ) -> anyhow::Result<()> {
+    run_on_replay_with_options(
+        route_ref,
+        Script {
+            label: script_label,
+            source: script_source,
+            ..Script::default()
+        },
+        response,
+    )
+}
+
+pub(crate) fn run_on_replay_with_options(
+    route_ref: &str,
+    script: Script<'_>,
+    response: &mut ScriptResponse,
+) -> anyhow::Result<()> {
     let transformed = run_message_script(
         route_ref,
         ON_REPLAY_HOOK,
-        script_label,
-        script_source,
+        script,
         response,
         response_to_lua_table,
         response_from_lua_table,
@@ -170,13 +237,18 @@ pub fn run_on_replay_script(
 fn run_message_script<T>(
     route_ref: &str,
     hook: ScriptHook,
-    script_label: &str,
-    script_source: &str,
+    script: Script<'_>,
     message: &T,
     to_lua_table: fn(&Lua, &T) -> mlua::Result<Table>,
     from_lua_table: fn(Table) -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    let lua = prepare_script_runtime(route_ref, hook.hook_name, script_label)?;
+    let script_label = script.label;
+    let lua = prepare_script_runtime(
+        route_ref,
+        hook.hook_name,
+        script_label,
+        script.memory_limit_bytes,
+    )?;
     let globals = lua.globals();
     let message_table = to_lua_table(&lua, message).map_err(|err| {
         script_context_error(
@@ -194,14 +266,16 @@ fn run_message_script<T>(
         })?;
 
     let chunk = lua
-        .load(script_source)
+        .load(script.source)
         .set_name(script_label)
         .into_function()
         .map_err(|err| {
             script_context_error(route_ref, hook.hook_name, script_label, "compile", err)
         })?;
     // The limit covers only the script's own execution, not VM setup and compilation.
-    arm_execution_limit(&lua);
+    if script.timeout_ms > 0 {
+        arm_execution_limit(&lua, Duration::from_millis(script.timeout_ms));
+    }
     chunk.call::<()>(()).map_err(|err| {
         script_context_error(route_ref, hook.hook_name, script_label, "execute", err)
     })?;
@@ -271,6 +345,7 @@ fn prepare_script_runtime(
     route_ref: &str,
     hook_name: &str,
     script_label: &str,
+    memory_limit_bytes: usize,
 ) -> anyhow::Result<Lua> {
     let lua = Lua::new();
     let globals = lua.globals();
@@ -283,8 +358,8 @@ fn prepare_script_runtime(
     lua.sandbox(true).map_err(|err| {
         script_context_error(route_ref, hook_name, script_label, "enable sandbox", err)
     })?;
-    lua.set_memory_limit(LUA_SCRIPT_MEMORY_LIMIT_BYTES)
-        .map_err(|err| {
+    if memory_limit_bytes > 0 {
+        lua.set_memory_limit(memory_limit_bytes).map_err(|err| {
             script_context_error(
                 route_ref,
                 hook_name,
@@ -293,17 +368,17 @@ fn prepare_script_runtime(
                 err,
             )
         })?;
-
+    }
     Ok(lua)
 }
 
-fn arm_execution_limit(lua: &Lua) {
-    let timeout_deadline = Instant::now() + LUA_SCRIPT_TIMEOUT;
+fn arm_execution_limit(lua: &Lua, timeout: Duration) {
+    let start = Instant::now();
     lua.set_interrupt(move |_| {
-        if Instant::now() >= timeout_deadline {
+        if start.elapsed() >= timeout {
             return Err(mlua::Error::runtime(format!(
                 "script exceeded {}ms execution limit",
-                LUA_SCRIPT_TIMEOUT.as_millis()
+                timeout.as_millis()
             )));
         }
         Ok(VmState::Continue)
@@ -469,8 +544,8 @@ fn script_context_error(
 #[cfg(test)]
 mod tests {
     use super::{
-        LUA_SCRIPT_MEMORY_LIMIT_BYTES, ScriptRecording, ScriptRequest, ScriptResponse,
-        run_on_record_script, run_on_replay_script, run_on_request_script, run_on_response_script,
+        Script, ScriptRecording, ScriptRequest, ScriptResponse, run_on_record_script,
+        run_on_replay_script, run_on_request_script, run_on_response_script,
     };
     use std::collections::BTreeMap;
 
@@ -654,12 +729,42 @@ request.headers["x-sandbox"] = "1"
     }
 
     #[test]
+    fn sweep_default_script_memory() {
+        let mut request = ScriptRequest::new("GET", "/", BTreeMap::new(), Vec::new());
+        run_on_request_script(
+            "route",
+            "test.lua",
+            r#"request.body = string.rep("x", 17 * 1024 * 1024)"#,
+            &mut request,
+        )
+        .unwrap();
+        assert_eq!(request.body.len(), 17 * 1024 * 1024);
+    }
+
+    #[test]
+    fn sweep_default_script_duration() {
+        let mut request = ScriptRequest::new("GET", "/", BTreeMap::new(), Vec::new());
+        run_on_request_script(
+            "route",
+            "test.lua",
+            "local n = 0 for i = 1, 20000000 do n += i end request.body = tostring(n)",
+            &mut request,
+        )
+        .unwrap();
+        assert_eq!(request.body, b"200000010000000");
+    }
+
+    #[test]
     fn script_execution_timeout_is_enforced() {
         let mut request = ScriptRequest::new("GET", "/v1", BTreeMap::new(), Vec::new());
-        let err = run_on_request_script(
+        let err = super::run_on_request_with_options(
             "routes[6] (timeout)",
-            "scripts/timeout.lua",
-            "while true do end",
+            Script {
+                label: "scripts/timeout.lua",
+                source: "while true do end",
+                timeout_ms: 10,
+                ..Script::default()
+            },
             &mut request,
         )
         .unwrap_err();
@@ -670,14 +775,14 @@ request.headers["x-sandbox"] = "1"
     #[test]
     fn script_memory_limit_is_enforced() {
         let mut request = ScriptRequest::new("GET", "/v1", BTreeMap::new(), Vec::new());
-        let script = format!(
-            "request.body = string.rep(\"x\", {})",
-            LUA_SCRIPT_MEMORY_LIMIT_BYTES * 4
-        );
-        let err = run_on_request_script(
+        let err = super::run_on_request_with_options(
             "routes[7] (memory)",
-            "scripts/memory.lua",
-            &script,
+            Script {
+                label: "scripts/memory.lua",
+                source: r#"request.body = string.rep("x", 2097152)"#,
+                memory_limit_bytes: 1024 * 1024,
+                ..Script::default()
+            },
             &mut request,
         )
         .unwrap_err();

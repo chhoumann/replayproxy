@@ -32,6 +32,8 @@ pub struct Config {
     pub routes: Vec<RouteConfig>,
     #[serde(skip)]
     source_path: Option<PathBuf>,
+    #[serde(skip)]
+    pub(crate) max_body_bytes_override: Option<usize>,
 }
 
 impl Config {
@@ -110,6 +112,13 @@ impl Config {
 
     pub fn source_path(&self) -> Option<&Path> {
         self.source_path.as_deref()
+    }
+
+    pub fn apply_max_body_bytes_override(&mut self, limit: Option<usize>) {
+        if let Some(bytes) = limit {
+            self.proxy.max_body_bytes = bytes;
+            self.max_body_bytes_override = limit;
+        }
     }
 
     pub fn apply_active_session_override(
@@ -260,16 +269,10 @@ pub struct ProxyConfig {
     pub admin_api_token: Option<String>,
     #[serde(default)]
     pub mode: Option<RouteMode>,
-    #[serde(default = "default_max_body_bytes")]
+    #[serde(default)]
     pub max_body_bytes: usize,
     #[serde(default)]
     pub tls: Option<TlsConfig>,
-}
-
-const DEFAULT_MAX_BODY_BYTES: usize = 1024 * 1024;
-
-fn default_max_body_bytes() -> usize {
-    DEFAULT_MAX_BODY_BYTES
 }
 
 fn loopback_for_addr_family(addr: SocketAddr) -> IpAddr {
@@ -335,10 +338,6 @@ impl ProxyConfig {
             );
         }
 
-        if self.max_body_bytes == 0 {
-            bail!("`proxy.max_body_bytes` must be greater than 0");
-        }
-
         if let Some(token) = self.admin_api_token.as_ref()
             && token.trim().is_empty()
         {
@@ -390,8 +389,6 @@ pub struct StorageConfig {
     #[serde(default)]
     pub retention_prune_interval_ms: Option<u64>,
 }
-
-const DEFAULT_RETENTION_PRUNE_INTERVAL_MS: u64 = 60 * 60 * 1_000;
 
 impl StorageConfig {
     fn normalize_and_validate(&mut self) -> anyhow::Result<()> {
@@ -456,14 +453,7 @@ impl StorageConfig {
             return None;
         }
 
-        Some(
-            self.retention_prune_interval()
-                .unwrap_or_else(Self::default_retention_prune_interval),
-        )
-    }
-
-    pub(crate) fn default_retention_prune_interval() -> Duration {
-        Duration::from_millis(DEFAULT_RETENTION_PRUNE_INTERVAL_MS)
+        self.retention_prune_interval()
     }
 }
 
@@ -1082,6 +1072,10 @@ impl RateLimitConfig {
 #[serde(deny_unknown_fields)]
 pub struct TransformConfig {
     #[serde(default)]
+    pub timeout_ms: u64,
+    #[serde(default)]
+    pub memory_limit_bytes: usize,
+    #[serde(default)]
     pub on_request: Option<String>,
     #[serde(default)]
     pub on_response: Option<String>,
@@ -1126,7 +1120,7 @@ mod tests {
     };
 
     use super::{
-        Config, LogFormat, RequestUrlLogMode, RouteMode, StorageConfig, TransformOversizeBehavior,
+        Config, LogFormat, RequestUrlLogMode, RouteMode, TransformOversizeBehavior,
         WebSocketRecordingMode,
     };
     use tempfile::tempdir;
@@ -1236,7 +1230,7 @@ recording_mode = "server-only"
         assert_eq!(config.proxy.listen.to_string(), "127.0.0.1:8080");
         assert_eq!(config.proxy.admin_port, Some(8081));
         assert_eq!(config.proxy.mode, Some(RouteMode::PassthroughCache));
-        assert_eq!(config.proxy.max_body_bytes, super::DEFAULT_MAX_BODY_BYTES);
+        assert_eq!(config.proxy.max_body_bytes, 0);
         assert_eq!(
             config
                 .proxy
@@ -1913,19 +1907,14 @@ admin_api_token = "   "
     }
 
     #[test]
-    fn proxy_max_body_bytes_must_be_positive() {
+    fn sweep_zero_body_limit_is_unbounded() {
         let toml = r#"
 [proxy]
 listen = "127.0.0.1:0"
 max_body_bytes = 0
 "#;
 
-        let err = Config::from_toml_str(toml).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("`proxy.max_body_bytes` must be greater than 0"),
-            "err: {err}"
-        );
+        assert_eq!(Config::from_toml_str(toml).unwrap().proxy.max_body_bytes, 0);
     }
 
     #[test]
@@ -2176,7 +2165,7 @@ path = "/tmp/replayproxy-tests"
     }
 
     #[test]
-    fn storage_effective_retention_prune_interval_defaults_when_retention_is_enabled() {
+    fn sweep_background_retention_is_opt_in() {
         let config = Config::from_toml_str(
             r#"
 [proxy]
@@ -2191,10 +2180,7 @@ max_recordings = 10
 
         let storage = config.storage.as_ref().unwrap();
         assert_eq!(storage.retention_prune_interval(), None);
-        assert_eq!(
-            storage.effective_retention_prune_interval(),
-            Some(StorageConfig::default_retention_prune_interval())
-        );
+        assert_eq!(storage.effective_retention_prune_interval(), None);
     }
 
     #[test]

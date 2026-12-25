@@ -3256,6 +3256,47 @@ mode = "record"
 }
 
 #[tokio::test]
+async fn sweep_large_body_by_default() {
+    let (upstream_addr, mut upstream_rx, upstream_shutdown) = spawn_upstream().await;
+
+    let config_toml = format!(
+        r#"
+[proxy]
+listen = "127.0.0.1:0"
+
+[[routes]]
+path_prefix = "/api"
+upstream = "http://{upstream_addr}"
+mode = "record"
+"#
+    );
+    let config = replayproxy::config::Config::from_toml_str(&config_toml).unwrap();
+    let proxy = replayproxy::proxy::serve(&config).await.unwrap();
+
+    let mut connector = HttpConnector::new();
+    connector.enforce_http(false);
+    let client: Client<HttpConnector, Full<Bytes>> =
+        Client::builder(TokioExecutor::new()).build(connector);
+
+    let proxy_uri: Uri = format!("http://{}/api/hello", proxy.listen_addr)
+        .parse()
+        .unwrap();
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(proxy_uri)
+        .body(Full::new(Bytes::from(vec![42; 1_048_577])))
+        .unwrap();
+    let res = client.request(req).await.unwrap();
+
+    assert_eq!(res.status(), StatusCode::CREATED);
+    assert_eq!(upstream_rx.recv().await.unwrap().body.len(), 1_048_577);
+    proxy.shutdown().await;
+    let join = upstream_shutdown();
+    join.abort();
+    let _ = join.await;
+}
+
+#[tokio::test]
 async fn oversized_request_body_returns_413_without_hitting_upstream() {
     let (upstream_addr, mut upstream_rx, upstream_shutdown) = spawn_upstream().await;
 
@@ -5815,7 +5856,7 @@ mode = "record"
 }
 
 #[tokio::test]
-async fn metrics_endpoint_reuses_cached_recording_totals_between_scrapes() {
+async fn sweep_metrics_reflect_external_delete_between_scrapes() {
     let storage_dir = tempfile::tempdir().unwrap();
 
     let default_storage = Storage::open(
@@ -5897,9 +5938,8 @@ active_session = "default"
     assert!(first_body.contains("replayproxy_recordings_total{session=\"default\"} 1"));
     assert!(first_body.contains("replayproxy_recordings_total{session=\"secondary\"} 1"));
 
-    let secondary_db_path =
-        replayproxy::session::resolve_session_db_path(storage_dir.path(), "secondary").unwrap();
-    fs::remove_file(secondary_db_path).unwrap();
+    let id = secondary_storage.list_recordings(0, 1).await.unwrap()[0].id;
+    assert!(secondary_storage.delete_recording(id).await.unwrap());
 
     let req = Request::builder()
         .method(Method::GET)
@@ -5911,7 +5951,15 @@ active_session = "default"
     let second_body_bytes = res.into_body().collect().await.unwrap().to_bytes();
     let second_body = String::from_utf8(second_body_bytes.to_vec()).unwrap();
     assert!(second_body.contains("replayproxy_recordings_total{session=\"default\"} 1"));
-    assert!(second_body.contains("replayproxy_recordings_total{session=\"secondary\"} 1"));
+    assert!(second_body.contains("replayproxy_recordings_total{session=\"secondary\"} 0"));
+
+    let id = default_storage.list_recordings(0, 1).await.unwrap()[0].id;
+    assert!(default_storage.delete_recording(id).await.unwrap());
+    let req = Request::get(format!("http://{admin_addr}/_admin/status"))
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let status = response_json(client.request(req).await.unwrap()).await;
+    assert_eq!(status["stats"]["active_session_recordings_total"], 0);
 
     proxy.shutdown().await;
 }
@@ -7053,6 +7101,68 @@ admin_port = 0
             .contains("session management is unavailable")
     );
 
+    proxy.shutdown().await;
+}
+
+#[tokio::test]
+async fn sweep_admin_pagination_is_optional() {
+    let storage_dir = tempfile::tempdir().unwrap();
+    let session_name = "staging";
+    let session_db_path =
+        replayproxy::session::resolve_session_db_path(storage_dir.path(), session_name).unwrap();
+    let storage = Storage::open(session_db_path).unwrap();
+
+    for i in 0..101 {
+        storage
+            .insert_recording(Recording {
+                match_key: "first-key".to_owned(),
+                request_method: "GET".to_owned(),
+                request_uri: "/api/ping".to_owned(),
+                request_headers: vec![("accept".to_owned(), b"application/json".to_vec())],
+                request_body: Vec::new(),
+                response_status: 200,
+                response_headers: vec![("content-type".to_owned(), b"application/json".to_vec())],
+                response_trailers: Vec::new(),
+                response_body: br#"{"ok":true}"#.to_vec(),
+                created_at_unix_ms: i,
+            })
+            .await
+            .unwrap();
+    }
+    let config_toml = format!(
+        r#"
+[proxy]
+listen = "127.0.0.1:0"
+admin_port = 0
+
+[storage]
+path = "{}"
+active_session = "{session_name}"
+"#,
+        storage_dir.path().display()
+    );
+    let config = replayproxy::config::Config::from_toml_str(&config_toml).unwrap();
+    let proxy = replayproxy::proxy::serve(&config).await.unwrap();
+    let admin_addr = proxy
+        .admin_listen_addr
+        .expect("admin listener should be started");
+
+    let mut connector = HttpConnector::new();
+    connector.enforce_http(false);
+    let client: Client<HttpConnector, Full<Bytes>> =
+        Client::builder(TokioExecutor::new()).build(connector);
+
+    for (query, expected) in [
+        ("", 101),
+        ("?method=GET", 101),
+        ("?limit=3", 3),
+        ("?offset=100", 1),
+    ] {
+        let uri = format!("http://{admin_addr}/_admin/sessions/{session_name}/recordings{query}");
+        let req = Request::get(uri).body(Full::new(Bytes::new())).unwrap();
+        let body = response_json(client.request(req).await.unwrap()).await;
+        assert_eq!(body["recordings"].as_array().unwrap().len(), expected);
+    }
     proxy.shutdown().await;
 }
 

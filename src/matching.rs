@@ -300,58 +300,6 @@ fn normalized_query_fingerprint_from_sorted(sorted: &[(&str, &str)]) -> String {
     normalized_query_fingerprint_from_segments(&digest_segments)
 }
 
-fn append_subset_query_fingerprint_candidates<'a>(
-    grouped: &'a [(String, usize)],
-    group_idx: usize,
-    current: &mut Vec<&'a str>,
-    out: &mut Vec<String>,
-) {
-    if group_idx == grouped.len() {
-        out.push(normalized_query_fingerprint_from_segments(
-            current.as_slice(),
-        ));
-        return;
-    }
-
-    let (digest, count) = (&grouped[group_idx].0, grouped[group_idx].1);
-    for selected in 0..=count {
-        for _ in 0..selected {
-            current.push(digest.as_str());
-        }
-        append_subset_query_fingerprint_candidates(grouped, group_idx + 1, current, out);
-        for _ in 0..selected {
-            current.pop();
-        }
-    }
-}
-
-fn grouped_query_params<'a>(sorted: Vec<(&'a str, &'a str)>) -> Vec<(&'a str, &'a str, usize)> {
-    let mut grouped = Vec::new();
-    for (name, value) in sorted {
-        if let Some((prev_name, prev_value, prev_count)) = grouped.last_mut()
-            && *prev_name == name
-            && *prev_value == value
-        {
-            *prev_count += 1;
-        } else {
-            grouped.push((name, value, 1usize));
-        }
-    }
-    grouped
-}
-
-fn subset_query_candidate_count(grouped: &[(&str, &str, usize)], limit: usize) -> Option<usize> {
-    let mut candidate_count = 1usize;
-    for (_, _, multiplicity) in grouped {
-        let factor = multiplicity.checked_add(1)?;
-        candidate_count = candidate_count.checked_mul(factor)?;
-        if candidate_count > limit {
-            return None;
-        }
-    }
-    Some(candidate_count)
-}
-
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ParsedSubsetQuery<'a> {
     sorted: Vec<(&'a str, &'a str)>,
@@ -397,28 +345,6 @@ pub(crate) fn normalize_stored_query_norm_to_fingerprint(stored_query_norm: &str
     }
 
     normalized_query_fingerprint(Some(stored_query_norm))
-}
-
-pub(crate) fn subset_query_candidate_fingerprints_with_limit(
-    query: Option<&str>,
-    max_candidates: usize,
-) -> Option<Vec<String>> {
-    let sorted = query_params_sorted(query);
-    if sorted.is_empty() {
-        return (max_candidates >= 1).then_some(vec![QUERY_NORM_FINGERPRINT_PREFIX.to_owned()]);
-    }
-
-    let grouped = grouped_query_params(sorted);
-    let candidate_count = subset_query_candidate_count(&grouped, max_candidates)?;
-
-    let grouped_digests: Vec<(String, usize)> = grouped
-        .iter()
-        .map(|(name, value, multiplicity)| (query_param_fingerprint(name, value), *multiplicity))
-        .collect();
-    let mut out = Vec::with_capacity(candidate_count);
-    let mut current = Vec::new();
-    append_subset_query_fingerprint_candidates(&grouped_digests, 0, &mut current, &mut out);
-    Some(out)
 }
 
 pub(crate) fn subset_normalized_query_matches_parsed_request(
@@ -627,8 +553,7 @@ mod tests {
         MatchKeyError, ParsedSubsetQuery, compute_match_key,
         normalize_stored_query_norm_to_fingerprint, normalized_query_fingerprint,
         query_param_count, query_params_sorted, stored_query_norm_param_count,
-        subset_normalized_query_matches_parsed_request,
-        subset_query_candidate_fingerprints_with_limit, subset_query_matches_sorted,
+        subset_normalized_query_matches_parsed_request, subset_query_matches_sorted,
     };
     use crate::config::RouteMatchConfig;
     use serde_json::Value;
@@ -1093,26 +1018,6 @@ headers_ignore = ["Date", "X-Request-Id"]
         assert!(!fingerprint.contains("token"));
         assert!(!fingerprint.contains("secret"));
         assert!(!fingerprint.contains("a=1"));
-    }
-
-    #[test]
-    fn subset_query_candidate_fingerprints_cover_multiplicity() {
-        let mut actual =
-            subset_query_candidate_fingerprints_with_limit(Some("b=2&a=1&a=1"), usize::MAX)
-                .unwrap();
-        actual.sort_unstable();
-
-        let mut expected = vec![
-            normalize_stored_query_norm_to_fingerprint(""),
-            normalize_stored_query_norm_to_fingerprint("a=1"),
-            normalize_stored_query_norm_to_fingerprint("a=1&a=1"),
-            normalize_stored_query_norm_to_fingerprint("b=2"),
-            normalize_stored_query_norm_to_fingerprint("a=1&b=2"),
-            normalize_stored_query_norm_to_fingerprint("a=1&a=1&b=2"),
-        ];
-        expected.sort_unstable();
-
-        assert_eq!(actual, expected);
     }
 
     #[test]

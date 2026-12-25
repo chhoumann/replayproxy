@@ -14,7 +14,6 @@ use crate::{
     },
 };
 
-const EXPORT_LIST_PAGE_SIZE: usize = 256;
 pub const EXPORT_MANIFEST_VERSION_V1: u32 = 1;
 pub const EXPORT_MANIFEST_VERSION_V2: u32 = 2;
 pub const CURRENT_EXPORT_MANIFEST_VERSION: u32 = 3;
@@ -113,15 +112,6 @@ impl From<SessionManagerError> for SessionExportError {
     }
 }
 
-#[derive(Debug)]
-struct ExportRecording {
-    id: i64,
-    recording: Recording,
-    query_norm: String,
-    response_chunks: Vec<ResponseChunk>,
-    websocket_frames: Vec<WebSocketFrame>,
-}
-
 #[derive(Debug, Serialize)]
 struct ExportManifest {
     version: u32,
@@ -164,7 +154,6 @@ pub async fn export_session(
         .open_session_storage(&request.session_name)
         .await
         .map_err(SessionExportError::Session)?;
-    let recordings = collect_recordings_for_export(&request.session_name, &storage).await?;
 
     let exported_at_unix_ms = unix_timestamp_ms();
     let output_dir = request.out_dir.unwrap_or_else(|| {
@@ -184,7 +173,7 @@ pub async fn export_session(
             format,
             &output_dir_for_task,
             exported_at_unix_ms,
-            recordings,
+            &storage,
         )
     })
     .await
@@ -213,7 +202,7 @@ fn write_export(
     format: SessionExportFormat,
     output_dir: &Path,
     exported_at_unix_ms: i64,
-    recordings: Vec<ExportRecording>,
+    storage: &Storage,
 ) -> Result<WriteExportResult, SessionExportError> {
     if output_dir.exists() {
         if !output_dir.is_dir() {
@@ -251,59 +240,69 @@ fn write_export(
         ))
     })?;
 
-    let mut manifest_entries = Vec::with_capacity(recordings.len());
-    for (index, export_recording) in recordings.into_iter().enumerate() {
-        let ExportRecording {
-            id,
-            recording,
-            query_norm,
-            response_chunks,
-            websocket_frames,
-        } = export_recording;
-        let file_name = recording_file_name(
-            index,
-            id,
-            &recording.request_method,
-            &recording.request_uri,
-            format,
-        );
-        let relative_file = Path::new("recordings").join(&file_name);
-        let file_path = output_dir.join(&relative_file);
+    let mut manifest_entries = Vec::new();
+    storage
+        .for_each_recording_blocking(
+            |id, mut recording, query_norm, mut response_chunks, websocket_frames| {
+                if legacy_redaction::scrub_recording_for_legacy_redaction(&mut recording) {
+                    response_chunks.clear();
+                }
+                let query_norm =
+                    crate::matching::normalize_stored_query_norm_to_fingerprint(&query_norm);
+                let index = manifest_entries.len();
+                let file_name = recording_file_name(
+                    index,
+                    id,
+                    &recording.request_method,
+                    &recording.request_uri,
+                    format,
+                );
+                let relative_file = Path::new("recordings").join(&file_name);
+                let file_path = output_dir.join(&relative_file);
 
-        let request_method = recording.request_method.clone();
-        let request_uri = recording.request_uri.clone();
-        let response_status = recording.response_status;
-        let created_at_unix_ms = recording.created_at_unix_ms;
+                let request_method = recording.request_method.clone();
+                let request_uri = recording.request_uri.clone();
+                let response_status = recording.response_status;
+                let created_at_unix_ms = recording.created_at_unix_ms;
 
-        let document = ExportRecordingDocument {
-            id,
-            recording,
-            query_norm,
-            response_chunks,
-            websocket_frames,
-        };
-        let document_bytes = serialize_export_bytes(format, &document).map_err(|err| {
-            SessionExportError::Internal(format!(
-                "serialize recording `{}` for export: {err}",
-                document.id
-            ))
+                let document = ExportRecordingDocument {
+                    id,
+                    recording,
+                    query_norm,
+                    response_chunks,
+                    websocket_frames,
+                };
+                let document_bytes = serialize_export_bytes(format, &document).map_err(|err| {
+                    SessionExportError::Internal(format!(
+                        "serialize recording `{}` for export: {err}",
+                        document.id
+                    ))
+                })?;
+                fs::write(&file_path, document_bytes).map_err(|err| {
+                    SessionExportError::Io(format!(
+                        "write exported recording {}: {err}",
+                        file_path.display()
+                    ))
+                })?;
+
+                manifest_entries.push(ExportManifestEntry {
+                    id: document.id,
+                    file: relative_file.to_string_lossy().into_owned(),
+                    request_method,
+                    request_uri,
+                    response_status,
+                    created_at_unix_ms,
+                });
+                Ok(())
+            },
+        )
+        .map_err(|err| {
+            err.downcast::<SessionExportError>().unwrap_or_else(|err| {
+                SessionExportError::Internal(format!(
+                    "read recordings from session `{session_name}`: {err}"
+                ))
+            })
         })?;
-        fs::write(&file_path, document_bytes).map_err(|err| {
-            SessionExportError::Io(format!(
-                "write exported recording {}: {err}",
-                file_path.display()
-            ))
-        })?;
-
-        manifest_entries.push(ExportManifestEntry {
-            id: document.id,
-            file: relative_file.to_string_lossy().into_owned(),
-            request_method,
-            request_uri,
-            response_status,
-            created_at_unix_ms,
-        });
-    }
 
     let manifest = ExportManifest {
         version: CURRENT_EXPORT_MANIFEST_VERSION,
@@ -329,78 +328,6 @@ fn write_export(
         manifest_path,
         recordings_exported: manifest.recordings.len(),
     })
-}
-
-async fn collect_recordings_for_export(
-    session_name: &str,
-    storage: &Storage,
-) -> Result<Vec<ExportRecording>, SessionExportError> {
-    let mut summaries = Vec::new();
-    let mut offset = 0;
-    loop {
-        let page = storage
-            .list_recordings(offset, EXPORT_LIST_PAGE_SIZE)
-            .await
-            .map_err(|err| {
-                SessionExportError::Internal(format!(
-                    "list recordings for session `{session_name}`: {err}"
-                ))
-            })?;
-        if page.is_empty() {
-            break;
-        }
-        offset += page.len();
-        summaries.extend(page);
-    }
-
-    let mut recordings = Vec::with_capacity(summaries.len());
-    for summary in summaries {
-        let (mut recording, query_norm) = storage
-            .get_recording_with_query_norm(summary.id)
-            .await
-            .map_err(|err| {
-                SessionExportError::Internal(format!(
-                    "read recording `{}` from session `{session_name}`: {err}",
-                    summary.id
-                ))
-            })?
-            .ok_or_else(|| {
-                SessionExportError::Internal(format!(
-                    "recording `{}` disappeared while exporting session `{session_name}`",
-                    summary.id
-                ))
-            })?;
-        let body_changed = legacy_redaction::scrub_recording_for_legacy_redaction(&mut recording);
-        let response_chunks = if body_changed {
-            Vec::new()
-        } else {
-            storage.get_response_chunks(summary.id).await.map_err(|err| {
-                SessionExportError::Internal(format!(
-                    "read response chunks for recording `{}` from session `{session_name}`: {err}",
-                    summary.id
-                ))
-            })?
-        };
-        let websocket_frames = storage
-            .get_websocket_frames(summary.id)
-            .await
-            .map_err(|err| {
-                SessionExportError::Internal(format!(
-                    "read websocket frames for recording `{}` from session `{session_name}`: {err}",
-                    summary.id
-                ))
-            })?;
-        recordings.push(ExportRecording {
-            id: summary.id,
-            recording,
-            query_norm: crate::matching::normalize_stored_query_norm_to_fingerprint(&query_norm),
-            response_chunks,
-            websocket_frames,
-        });
-    }
-
-    recordings.sort_by_key(|recording| recording.id);
-    Ok(recordings)
 }
 
 fn default_output_dir(base_path: &Path, session_name: &str, exported_at_unix_ms: i64) -> PathBuf {

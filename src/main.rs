@@ -25,7 +25,6 @@ use replayproxy::{
 };
 use serde::{Deserialize, Serialize};
 
-const DEFAULT_RECORDING_PAGE_LIMIT: usize = 100;
 const ADMIN_API_TOKEN_HEADER: &str = "x-replayproxy-admin-token";
 const PRESET_FILE_EXTENSION: &str = "toml";
 const USER_PRESETS_DIR_NAME: &str = "presets";
@@ -73,6 +72,9 @@ enum Command {
         /// Override the active storage session.
         #[arg(long)]
         active_session: Option<String>,
+        /// Override proxy.max_body_bytes (0 disables the limit).
+        #[arg(long)]
+        max_body_bytes: Option<usize>,
         /// Override log level (trace, debug, info, warn, error, off).
         #[arg(long)]
         log_level: Option<String>,
@@ -184,9 +186,9 @@ enum RecordingCommand {
         /// Pagination offset.
         #[arg(long, default_value_t = 0)]
         offset: usize,
-        /// Pagination limit.
-        #[arg(long, default_value_t = DEFAULT_RECORDING_PAGE_LIMIT)]
-        limit: usize,
+        /// Maximum number of recordings to return (default: all).
+        #[arg(long)]
+        limit: Option<usize>,
     },
     /// Search recordings by URL substring, optional leading HTTP method token, and body content.
     Search {
@@ -198,9 +200,9 @@ enum RecordingCommand {
         /// Pagination offset.
         #[arg(long, default_value_t = 0)]
         offset: usize,
-        /// Pagination limit.
-        #[arg(long, default_value_t = DEFAULT_RECORDING_PAGE_LIMIT)]
-        limit: usize,
+        /// Maximum number of recordings to return (default: all).
+        #[arg(long)]
+        limit: Option<usize>,
     },
     /// Delete a recording by id.
     Delete {
@@ -798,8 +800,7 @@ active_session = "default"
 # optional: time-based retention window (choose one)
 # max_age_days = 30
 # max_age_hours = 12
-# optional: override background retention prune interval (milliseconds)
-# default is 3600000 (1 hour) when max_recordings or max_age_* is set
+# Optional background pruning when max_recordings or max_age_* is set
 # retention_prune_interval_ms = 3600000
 
 [logging]
@@ -1495,8 +1496,10 @@ async fn main() -> anyhow::Result<()> {
             config,
             active_session,
             log_level,
+            max_body_bytes,
         } => {
             let mut config = Config::load(config.as_deref())?;
+            config.apply_max_body_bytes_override(max_body_bytes);
             config.apply_active_session_override(active_session.as_deref())?;
             logging::init(&config, log_level.as_deref())?;
             let proxy = replayproxy::proxy::serve(&config).await?;
@@ -2056,6 +2059,7 @@ active_session = "{active_session}"
                 config,
                 active_session,
                 log_level,
+                ..
             } => (config, active_session, log_level),
             other => panic!("expected serve command, got {other:?}"),
         };
@@ -2073,6 +2077,7 @@ active_session = "{active_session}"
                 config,
                 active_session,
                 log_level,
+                ..
             } => (config, active_session, log_level),
             other => panic!("expected serve command, got {other:?}"),
         };
@@ -2090,6 +2095,7 @@ active_session = "{active_session}"
                 config,
                 active_session,
                 log_level,
+                ..
             } => (config, active_session, log_level),
             other => panic!("expected serve command, got {other:?}"),
         };
@@ -2114,6 +2120,7 @@ active_session = "{active_session}"
                 config,
                 active_session,
                 log_level,
+                ..
             } => (config, active_session, log_level),
             other => panic!("expected serve command, got {other:?}"),
         };
@@ -2131,6 +2138,7 @@ active_session = "{active_session}"
                 config,
                 active_session,
                 log_level,
+                ..
             } => (config, active_session, log_level),
             other => panic!("expected serve command, got {other:?}"),
         };
@@ -2664,7 +2672,7 @@ listen = "127.0.0.1:8080"
             RecordingCommand::List {
                 session: Some("staging".to_owned()),
                 offset: 10,
-                limit: 25,
+                limit: Some(25),
             }
         );
     }
@@ -2691,7 +2699,7 @@ listen = "127.0.0.1:8080"
                 query: "POST /chat/completions".to_owned(),
                 session: Some("default".to_owned()),
                 offset: 0,
-                limit: 100,
+                limit: None,
             }
         );
     }
@@ -3854,6 +3862,44 @@ max_age_hours = 1
     }
 
     #[tokio::test]
+    async fn sweep_recording_pagination_is_optional() {
+        let dir = tempdir().unwrap();
+        let config = config_with_storage(dir.path(), Some("default"));
+        let storage = Storage::from_config(&config).unwrap().unwrap();
+        for i in 0..101 {
+            storage
+                .insert_recording(recording_fixture("key", "GET", "/match", i))
+                .await
+                .unwrap();
+        }
+        for args in [vec!["list"], vec!["search", "/match"]] {
+            for (flags, expected) in [
+                (vec![], 101),
+                (vec!["--limit", "3"], 3),
+                (vec!["--offset", "100"], 1),
+            ] {
+                let cli = Cli::try_parse_from(
+                    ["replayproxy", "recording"]
+                        .into_iter()
+                        .chain(args.clone())
+                        .chain(flags),
+                )
+                .unwrap();
+                let Command::Recording { action, .. } = cli.command else {
+                    panic!()
+                };
+                match run_recording_command(&config, action).await.unwrap() {
+                    RecordingCommandOutcome::Listed { recordings, .. }
+                    | RecordingCommandOutcome::Searched { recordings, .. } => {
+                        assert_eq!(recordings.len(), expected)
+                    }
+                    _ => panic!(),
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn recording_list_search_delete_round_trip() {
         let temp_dir = tempdir().expect("tempdir should be created");
         let config = config_with_storage(temp_dir.path(), Some("default"));
@@ -3884,7 +3930,7 @@ max_age_hours = 1
             RecordingCommand::List {
                 session: None,
                 offset: 0,
-                limit: 10,
+                limit: Some(10),
             },
         )
         .await
@@ -3910,7 +3956,7 @@ max_age_hours = 1
                 query: "POST /chat".to_owned(),
                 session: None,
                 offset: 0,
-                limit: 10,
+                limit: Some(10),
             },
         )
         .await
@@ -3935,7 +3981,7 @@ max_age_hours = 1
                 query: "body:response:/v1/chat/completions".to_owned(),
                 session: None,
                 offset: 0,
-                limit: 10,
+                limit: Some(10),
             },
         )
         .await
@@ -4034,7 +4080,7 @@ max_age_hours = 1
             RecordingCommand::List {
                 session: None,
                 offset: 0,
-                limit: 10,
+                limit: Some(10),
             },
         )
         .await
@@ -4056,7 +4102,7 @@ max_age_hours = 1
             RecordingCommand::List {
                 session: Some("staging".to_owned()),
                 offset: 0,
-                limit: 10,
+                limit: Some(10),
             },
         )
         .await
@@ -4082,7 +4128,7 @@ max_age_hours = 1
             RecordingCommand::List {
                 session: None,
                 offset: 0,
-                limit: 10,
+                limit: Some(10),
             },
         )
         .await

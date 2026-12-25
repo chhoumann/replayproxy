@@ -60,8 +60,8 @@ use tracing::Instrument as _;
 
 #[cfg(feature = "scripting")]
 use crate::scripting::{
-    ScriptRecording, ScriptRequest, ScriptResponse, run_on_record_script, run_on_replay_script,
-    run_on_request_script, run_on_response_script,
+    Script, ScriptRecording, ScriptRequest, ScriptResponse, run_on_record_with_options,
+    run_on_replay_with_options, run_on_request_with_options, run_on_response_with_options,
 };
 use crate::{
     ca,
@@ -86,8 +86,6 @@ type ProxyHttpsConnector = HttpsConnector<HttpConnector>;
 type HttpClient = Client<ProxyHttpsConnector, ProxyBody>;
 type UpgradedWebSocket = tokio_tungstenite::WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>;
 const REDACTION_PLACEHOLDER: &str = "[REDACTED]";
-const SUBSET_QUERY_CANDIDATE_LIMIT: usize = 4096;
-const ADMIN_RECORDINGS_DEFAULT_LIMIT: usize = 100;
 const ADMIN_API_TOKEN_HEADER: &str = "x-replayproxy-admin-token";
 #[cfg(feature = "watch")]
 const CONFIG_WATCH_DEBOUNCE_WINDOW: Duration = Duration::from_millis(250);
@@ -105,7 +103,6 @@ const DURATION_HISTOGRAM_BUCKETS: [(&str, u64); 12] = [
     ("5", 5_000_000),
     ("10", 10_000_000),
 ];
-const RECORDINGS_TOTALS_CACHE_TTL: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 pub struct ProxyHandle {
@@ -181,13 +178,11 @@ pub async fn serve(config: &Config) -> anyhow::Result<ProxyHandle> {
         config,
     )?)));
     let session_runtime = Arc::new(RwLock::new(ActiveSessionRuntime::from_config(config)?));
-    let initial_recordings_total = active_session_recordings_total(&session_runtime).await;
     let runtime_status = Arc::new(RuntimeStatus::new(
         config,
         listen_addr,
         admin_listen_addr,
         Arc::clone(&session_runtime),
-        initial_recordings_total,
     ));
     let metrics_enabled = config
         .metrics
@@ -229,6 +224,7 @@ pub async fn serve(config: &Config) -> anyhow::Result<ProxyHandle> {
             runtime_config: Arc::clone(&runtime_config),
             status: Arc::clone(&runtime_status),
             admin_api_token: config.proxy.admin_api_token.clone(),
+            max_body_bytes_override: config.max_body_bytes_override,
             reload_lock: AsyncMutex::new(()),
         })
     });
@@ -246,11 +242,8 @@ pub async fn serve(config: &Config) -> anyhow::Result<ProxyHandle> {
         if let (Some(session_manager), Some(retention_prune_interval)) =
             (session_manager.clone(), retention_prune_interval)
         {
-            let (shutdown_tx, join) = spawn_retention_pruner(
-                session_manager,
-                Arc::clone(&runtime_status),
-                retention_prune_interval,
-            );
+            let (shutdown_tx, join) =
+                spawn_retention_pruner(session_manager, retention_prune_interval);
             (Some(shutdown_tx), Some(join))
         } else {
             (None, None)
@@ -377,7 +370,6 @@ fn resolve_request_url_log_mode(config: &Config) -> RequestUrlLogMode {
 
 fn spawn_retention_pruner(
     session_manager: SessionManager,
-    status: Arc<RuntimeStatus>,
     interval: Duration,
 ) -> (oneshot::Sender<()>, tokio::task::JoinHandle<()>) {
     let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
@@ -392,7 +384,7 @@ fn spawn_retention_pruner(
         loop {
             tokio::select! {
                 _ = &mut shutdown_rx => break,
-                _ = ticker.tick() => run_retention_prune_tick(&session_manager, &status).await,
+                _ = ticker.tick() => run_retention_prune_tick(&session_manager).await,
             }
         }
 
@@ -401,7 +393,7 @@ fn spawn_retention_pruner(
     (shutdown_tx, join)
 }
 
-async fn run_retention_prune_tick(session_manager: &SessionManager, status: &Arc<RuntimeStatus>) {
+async fn run_retention_prune_tick(session_manager: &SessionManager) {
     let sessions = match session_manager.list_sessions().await {
         Ok(sessions) => sessions,
         Err(err) => {
@@ -413,10 +405,8 @@ async fn run_retention_prune_tick(session_manager: &SessionManager, status: &Arc
         return;
     }
 
-    let active_session = status.active_session();
     let mut checked_sessions = 0usize;
     let mut deleted_recordings = 0u64;
-    let mut active_session_count_refreshed = false;
 
     for session_name in sessions {
         checked_sessions = checked_sessions.saturating_add(1);
@@ -440,26 +430,9 @@ async fn run_retention_prune_tick(session_manager: &SessionManager, status: &Arc
             }
         };
         deleted_recordings = deleted_recordings.saturating_add(deleted_for_session);
-
-        if deleted_for_session > 0 && session_name == active_session {
-            match storage.count_recordings().await {
-                Ok(remaining) => {
-                    status.set_active_session_recordings_total(remaining);
-                    active_session_count_refreshed = true;
-                }
-                Err(err) => {
-                    tracing::debug!(
-                        "failed to refresh active session recording count after background retention prune for `{session_name}`: {err}"
-                    );
-                }
-            }
-        }
     }
 
     if deleted_recordings > 0 {
-        if !active_session_count_refreshed {
-            status.invalidate_recordings_totals_cache();
-        }
         tracing::info!(
             sessions_checked = checked_sessions,
             deleted_recordings,
@@ -581,16 +554,7 @@ fn maybe_autogenerate_tls_ca_material(cert_path: &Path, key_path: &Path) -> anyh
     )
 }
 
-async fn active_session_recordings_total(
-    session_runtime: &Arc<RwLock<ActiveSessionRuntime>>,
-) -> u64 {
-    let active_storage = {
-        session_runtime
-            .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .storage
-            .clone()
-    };
+async fn active_session_recordings_total(active_storage: Option<&Storage>) -> u64 {
     let Some(storage) = active_storage else {
         return 0;
     };
@@ -653,6 +617,8 @@ struct RouteTransformScripts {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LoadedScript {
+    timeout_ms: u64,
+    memory_limit_bytes: usize,
     path: PathBuf,
     source: Arc<str>,
 }
@@ -971,24 +937,28 @@ fn load_route_transform_scripts(
 
     Ok(RouteTransformScripts {
         on_request: load_transform_script_for_hook(
+            transform,
             route_ref,
             "on_request",
             transform.on_request.as_deref(),
             config_source_path,
         )?,
         on_response: load_transform_script_for_hook(
+            transform,
             route_ref,
             "on_response",
             transform.on_response.as_deref(),
             config_source_path,
         )?,
         on_record: load_transform_script_for_hook(
+            transform,
             route_ref,
             "on_record",
             transform.on_record.as_deref(),
             config_source_path,
         )?,
         on_replay: load_transform_script_for_hook(
+            transform,
             route_ref,
             "on_replay",
             transform.on_replay.as_deref(),
@@ -1140,6 +1110,7 @@ fn proto_file_extension_is_proto(path: &Path) -> bool {
 }
 
 fn load_transform_script_for_hook(
+    transform: &TransformConfig,
     route_ref: &str,
     hook_name: &str,
     script_path: Option<&str>,
@@ -1163,6 +1134,8 @@ fn load_transform_script_for_hook(
     })?;
 
     Ok(Some(LoadedScript {
+        timeout_ms: transform.timeout_ms,
+        memory_limit_bytes: transform.memory_limit_bytes,
         path: resolved_path,
         source: Arc::from(source),
     }))
@@ -1287,9 +1260,7 @@ struct RuntimeStatus {
     cache_misses_total: AtomicU64,
     upstream_requests_total: AtomicU64,
     active_connections: AtomicU64,
-    active_session_recordings_total: AtomicU64,
     metrics_state: Mutex<RuntimeMetricsState>,
-    recordings_totals_cache: Mutex<RecordingsTotalsCache>,
 }
 
 #[derive(Debug)]
@@ -1309,6 +1280,7 @@ struct ConfigReloader {
     runtime_config: SharedRuntime,
     status: Arc<RuntimeStatus>,
     admin_api_token: Option<String>,
+    max_body_bytes_override: Option<usize>,
     reload_lock: AsyncMutex<()>,
 }
 
@@ -1384,7 +1356,7 @@ struct AdminSessionPruneResponse {
 struct AdminRecordingsResponse {
     session: String,
     offset: usize,
-    limit: usize,
+    limit: Option<usize>,
     recordings: Vec<AdminRecordingSummary>,
 }
 
@@ -1424,25 +1396,13 @@ struct AdminResponseDetails {
     body: Vec<u8>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 struct AdminRecordingsQuery {
     offset: usize,
-    limit: usize,
+    limit: Option<usize>,
     method: Option<String>,
     url_contains: Option<String>,
     body_contains: Option<String>,
-}
-
-impl Default for AdminRecordingsQuery {
-    fn default() -> Self {
-        Self {
-            offset: 0,
-            limit: ADMIN_RECORDINGS_DEFAULT_LIMIT,
-            method: None,
-            url_contains: None,
-            body_contains: None,
-        }
-    }
 }
 
 impl From<RecordingSummary> for AdminRecordingSummary {
@@ -1622,31 +1582,6 @@ impl RuntimeMetricsState {
     }
 }
 
-#[derive(Debug, Default)]
-struct RecordingsTotalsCache {
-    totals: Vec<(String, u64)>,
-    refreshed_at: Option<Instant>,
-}
-
-impl RecordingsTotalsCache {
-    fn get_if_fresh(&self, max_age: Duration) -> Option<Vec<(String, u64)>> {
-        let refreshed_at = self.refreshed_at?;
-        if refreshed_at.elapsed() > max_age {
-            return None;
-        }
-        Some(self.totals.clone())
-    }
-
-    fn set(&mut self, totals: Vec<(String, u64)>) {
-        self.totals = totals;
-        self.refreshed_at = Some(Instant::now());
-    }
-
-    fn invalidate(&mut self) {
-        self.refreshed_at = None;
-    }
-}
-
 #[derive(Debug)]
 struct ActiveConnectionGuard {
     status: Arc<RuntimeStatus>,
@@ -1671,7 +1606,6 @@ impl RuntimeStatus {
         proxy_listen_addr: SocketAddr,
         admin_listen_addr: Option<SocketAddr>,
         session_runtime: Arc<RwLock<ActiveSessionRuntime>>,
-        initial_recordings_total: u64,
     ) -> Self {
         Self {
             started_at: Instant::now(),
@@ -1685,21 +1619,22 @@ impl RuntimeStatus {
             cache_misses_total: AtomicU64::new(0),
             upstream_requests_total: AtomicU64::new(0),
             active_connections: AtomicU64::new(0),
-            active_session_recordings_total: AtomicU64::new(initial_recordings_total),
             metrics_state: Mutex::new(RuntimeMetricsState::new()),
-            recordings_totals_cache: Mutex::new(RecordingsTotalsCache::default()),
         }
     }
 
-    fn snapshot(&self) -> AdminStatusResponse {
+    async fn snapshot(&self) -> AdminStatusResponse {
         let uptime_ms = u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX);
         let session_runtime = self
             .session_runtime
             .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let active_session_recordings_total =
+            active_session_recordings_total(session_runtime.storage.as_ref()).await;
         AdminStatusResponse {
             uptime_ms,
-            active_session: session_runtime.active_session.clone(),
+            active_session: session_runtime.active_session,
             proxy_listen_addr: self.proxy_listen_addr.clone(),
             admin_listen_addr: self.admin_listen_addr.clone(),
             routes_configured: self.routes_configured.load(Ordering::Relaxed),
@@ -1710,9 +1645,7 @@ impl RuntimeStatus {
                 cache_misses_total: self.cache_misses_total.load(Ordering::Relaxed),
                 upstream_requests_total: self.upstream_requests_total.load(Ordering::Relaxed),
                 active_connections: self.active_connections.load(Ordering::Relaxed),
-                active_session_recordings_total: self
-                    .active_session_recordings_total
-                    .load(Ordering::Relaxed),
+                active_session_recordings_total,
             },
         }
     }
@@ -1737,54 +1670,8 @@ impl RuntimeStatus {
             });
     }
 
-    fn set_active_session_recordings_total(&self, total: u64) {
-        self.active_session_recordings_total
-            .store(total, Ordering::Relaxed);
-        self.invalidate_recordings_totals_cache();
-    }
-
-    fn increment_active_session_recordings_total(&self) {
-        self.active_session_recordings_total
-            .fetch_add(1, Ordering::Relaxed);
-        self.invalidate_recordings_totals_cache();
-    }
-
     fn set_routes_configured(&self, count: usize) {
         self.routes_configured.store(count, Ordering::Relaxed);
-    }
-
-    fn decrement_active_session_recordings_total(&self) {
-        let _ = self.active_session_recordings_total.try_update(
-            Ordering::Relaxed,
-            Ordering::Relaxed,
-            |value| value.checked_sub(1),
-        );
-        self.invalidate_recordings_totals_cache();
-    }
-
-    fn active_session_recordings_total(&self) -> u64 {
-        self.active_session_recordings_total.load(Ordering::Relaxed)
-    }
-
-    fn cached_recordings_totals(&self) -> Option<Vec<(String, u64)>> {
-        self.recordings_totals_cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get_if_fresh(RECORDINGS_TOTALS_CACHE_TTL)
-    }
-
-    fn set_recordings_totals_cache(&self, totals: Vec<(String, u64)>) {
-        self.recordings_totals_cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .set(totals);
-    }
-
-    fn invalidate_recordings_totals_cache(&self) {
-        self.recordings_totals_cache
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .invalidate();
     }
 
     fn observe_proxy_request(&self, mode: Option<RouteMode>, method: &str, status: StatusCode) {
@@ -1981,9 +1868,10 @@ fn format_route_indices(route_indices: &[usize]) -> String {
 impl ConfigReloader {
     async fn reload(&self) -> anyhow::Result<AdminConfigReloadResponse> {
         let _reload_guard = self.reload_lock.lock().await;
-        let config = Config::from_path(&self.source_path).map_err(|err| {
+        let mut config = Config::from_path(&self.source_path).map_err(|err| {
             anyhow::anyhow!("reload config from {}: {err}", self.source_path.display())
         })?;
+        config.apply_max_body_bytes_override(self.max_body_bytes_override);
         let admin_api_token_changed = config.proxy.admin_api_token != self.admin_api_token;
         let restart_required = admin_api_token_changed;
         let mut reload_hints = Vec::new();
@@ -2872,7 +2760,11 @@ async fn handle_proxy_request(
     request_runtime_config: RequestRuntimeConfig,
     request_url: String,
 ) -> Result<Response<ProxyBody>, Infallible> {
-    let max_body_bytes = request_runtime_config.max_body_bytes;
+    // Zero disables the configured cap. All buffers are indexed by usize.
+    let max_body_bytes = match request_runtime_config.max_body_bytes {
+        0 => usize::MAX,
+        bytes => bytes,
+    };
 
     let mut route_ref: Option<&str> = None;
     let mut mode: Option<RouteMode> = None;
@@ -3244,14 +3136,11 @@ async fn handle_proxy_request(
                         .insert_final(finalized)
                         .await
                     {
-                        Ok(recording_id) => {
-                            state.status.increment_active_session_recordings_total();
-                            Some(WebSocketRecordingTarget {
-                                storage: pending_websocket_recording.storage,
-                                recording_id,
-                                recording_mode: pending_websocket_recording.recording_mode,
-                            })
-                        }
+                        Ok(recording_id) => Some(WebSocketRecordingTarget {
+                            storage: pending_websocket_recording.storage,
+                            recording_id,
+                            recording_mode: pending_websocket_recording.recording_mode,
+                        }),
                         Err(err) => {
                             tracing::debug!(
                                 route = %route.route_ref,
@@ -3751,11 +3640,9 @@ async fn handle_proxy_request(
         let request_method = parts.method.to_string();
         let request_body = body_bytes.to_vec();
         let route = Arc::clone(&route);
-        let status = Arc::clone(&state.status);
         move |parts: &hyper::http::response::Parts| Capture {
             storage,
             route,
-            status,
             draft: RecordingDraft {
                 recording: Recording {
                     match_key: match_key.expect("recording requires a match key"),
@@ -4223,23 +4110,6 @@ async fn lookup_recording_for_request(
     request_uri: &Uri,
     match_key: &str,
 ) -> anyhow::Result<Option<StoredRecording>> {
-    lookup_recording_for_request_with_subset_limit(
-        storage,
-        route_match,
-        request_uri,
-        match_key,
-        SUBSET_QUERY_CANDIDATE_LIMIT,
-    )
-    .await
-}
-
-async fn lookup_recording_for_request_with_subset_limit(
-    storage: &Storage,
-    route_match: Option<&RouteMatchConfig>,
-    request_uri: &Uri,
-    match_key: &str,
-    subset_candidate_limit: usize,
-) -> anyhow::Result<Option<StoredRecording>> {
     let query_mode = route_match
         .map(|route_match| route_match.query)
         .unwrap_or(QueryMatchMode::Exact);
@@ -4249,63 +4119,8 @@ async fn lookup_recording_for_request_with_subset_limit(
     }
 
     let request_query = request_uri.query();
-    let request_query_param_count = matching::query_param_count(request_query);
-
-    if let Some(subset_query_normalizations) =
-        matching::subset_query_candidate_fingerprints_with_limit(
-            request_query,
-            subset_candidate_limit,
-        )
-    {
-        let fast_path_result = storage
-            .get_latest_recording_with_id_by_match_key_and_query_subset(
-                match_key,
-                subset_query_normalizations,
-            )
-            .await?;
-        if fast_path_result.is_some() {
-            return Ok(fast_path_result);
-        }
-
-        return run_subset_lookup_fallback_scan(
-            storage,
-            match_key,
-            request_query,
-            subset_candidate_limit,
-            request_query_param_count,
-            "fast_path_miss",
-        )
-        .await;
-    }
-
-    run_subset_lookup_fallback_scan(
-        storage,
-        match_key,
-        request_query,
-        subset_candidate_limit,
-        request_query_param_count,
-        "candidate_limit_exceeded",
-    )
-    .await
-}
-
-async fn run_subset_lookup_fallback_scan(
-    storage: &Storage,
-    match_key: &str,
-    request_query: Option<&str>,
-    subset_candidate_limit: usize,
-    request_query_param_count: usize,
-    fallback_reason: &'static str,
-) -> anyhow::Result<Option<StoredRecording>> {
-    tracing::debug!(
-        match_key = %sanitize_match_key(match_key),
-        subset_candidate_limit,
-        request_query_param_count,
-        fallback_reason,
-        "subset lookup falling back to index-assisted candidate scan"
-    );
-
-    let fallback_result = storage
+    // Use the parameter index directly instead of enumerating the query power set.
+    let subset_result = storage
         .get_latest_recording_with_id_by_match_key_and_query_subset_scan_with_stats(
             match_key,
             request_query,
@@ -4313,14 +4128,11 @@ async fn run_subset_lookup_fallback_scan(
         .await?;
     tracing::debug!(
         match_key = %sanitize_match_key(match_key),
-        subset_candidate_limit,
-        request_query_param_count,
-        fallback_reason,
-        matched = fallback_result.recording.is_some(),
-        scanned_rows = fallback_result.scanned_rows,
-        "completed subset lookup fallback candidate scan"
+        matched = subset_result.recording.is_some(),
+        scanned_rows = subset_result.scanned_rows,
+        "completed subset lookup"
     );
-    Ok(fallback_result.recording)
+    Ok(subset_result.recording)
 }
 
 fn build_upstream_uri(upstream_base: &Uri, original: &Uri) -> anyhow::Result<Uri> {
@@ -5081,13 +4893,22 @@ async fn run_script_off_runtime<T: Send + 'static>(
     route_ref: &str,
     script: &LoadedScript,
     mut message: T,
-    run: fn(&str, &str, &str, &mut T) -> anyhow::Result<()>,
+    run: fn(&str, Script<'_>, &mut T) -> anyhow::Result<()>,
 ) -> anyhow::Result<T> {
     let route_ref = route_ref.to_owned();
     let label = script.path.display().to_string();
-    let source = Arc::clone(&script.source);
+    let script = script.clone();
     tokio::task::spawn_blocking(move || {
-        run(&route_ref, &label, &source, &mut message)?;
+        run(
+            &route_ref,
+            Script {
+                label: &label,
+                source: &script.source,
+                timeout_ms: script.timeout_ms,
+                memory_limit_bytes: script.memory_limit_bytes,
+            },
+            &mut message,
+        )?;
         Ok(message)
     })
     .await
@@ -5111,7 +4932,8 @@ async fn apply_on_request_script(
         request_utf8_headers,
         body_bytes.to_vec(),
     );
-    let request = run_script_off_runtime(route_ref, script, request, run_on_request_script).await?;
+    let request =
+        run_script_off_runtime(route_ref, script, request, run_on_request_with_options).await?;
 
     parts.method = Method::from_bytes(request.method.as_bytes()).map_err(|err| {
         anyhow::anyhow!("apply transformed request method for route `{route_ref}`: {err}")
@@ -5146,7 +4968,7 @@ async fn apply_on_response_script(
         body_bytes.to_vec(),
     );
     let response =
-        run_script_off_runtime(route_ref, script, response, run_on_response_script).await?;
+        run_script_off_runtime(route_ref, script, response, run_on_response_with_options).await?;
 
     parts.status = StatusCode::from_u16(response.status).map_err(|err| {
         anyhow::anyhow!("apply transformed response status for route `{route_ref}`: {err}")
@@ -5191,8 +5013,13 @@ async fn apply_on_record_script(
             recording.response_body.clone(),
         ),
     );
-    let script_recording =
-        run_script_off_runtime(route_ref, script, script_recording, run_on_record_script).await?;
+    let script_recording = run_script_off_runtime(
+        route_ref,
+        script,
+        script_recording,
+        run_on_record_with_options,
+    )
+    .await?;
 
     recording.request_method = script_recording.request.method;
     recording.request_uri = script_recording.request.url;
@@ -5228,7 +5055,7 @@ async fn apply_on_replay_script(
         recording.response_body.clone(),
     );
     let response =
-        run_script_off_runtime(route_ref, script, response, run_on_replay_script).await?;
+        run_script_off_runtime(route_ref, script, response, run_on_replay_with_options).await?;
 
     recording.response_status = response.status;
     recording.response_headers =
@@ -5579,8 +5406,8 @@ fn format_route_ref(route: &crate::config::RouteConfig, idx: usize) -> String {
     format!("routes[{idx}]")
 }
 
-fn admin_status_response(status: &RuntimeStatus) -> Response<Full<Bytes>> {
-    match serde_json::to_vec(&status.snapshot()) {
+fn admin_status_response(status: &AdminStatusResponse) -> Response<Full<Bytes>> {
+    match serde_json::to_vec(status) {
         Ok(body) => {
             let mut response = Response::new(Full::new(Bytes::from(body)));
             *response.status_mut() = StatusCode::OK;
@@ -5654,24 +5481,13 @@ fn append_prometheus_histogram(
 
 async fn recordings_totals_by_session(
     session_manager: Option<&SessionManager>,
-    status: &RuntimeStatus,
+    status: &AdminStatusResponse,
 ) -> Vec<(String, u64)> {
-    if let Some(cached_totals) = status.cached_recordings_totals() {
-        return cached_totals;
-    }
-    let totals = recordings_totals_by_session_uncached(session_manager, status).await;
-    status.set_recordings_totals_cache(totals.clone());
-    totals
-}
-
-async fn recordings_totals_by_session_uncached(
-    session_manager: Option<&SessionManager>,
-    status: &RuntimeStatus,
-) -> Vec<(String, u64)> {
+    // Read committed counts on each scrape, including writes from other processes.
     let fallback = || {
         vec![(
-            status.active_session(),
-            status.active_session_recordings_total(),
+            status.active_session.clone(),
+            status.stats.active_session_recordings_total,
         )]
     };
     let Some(session_manager) = session_manager else {
@@ -5689,6 +5505,10 @@ async fn recordings_totals_by_session_uncached(
 
     let mut totals = Vec::with_capacity(sessions.len());
     for session_name in sessions {
+        if session_name == status.active_session {
+            totals.push((session_name, status.stats.active_session_recordings_total));
+            continue;
+        }
         let total = match session_manager.open_session_storage(&session_name).await {
             Ok(storage) => match storage.count_recordings().await {
                 Ok(total) => total,
@@ -5715,9 +5535,9 @@ async fn recordings_totals_by_session_uncached(
 
 fn admin_metrics_response(
     status: &RuntimeStatus,
+    snapshot: &AdminStatusResponse,
     recordings_totals: &[(String, u64)],
 ) -> Response<Full<Bytes>> {
-    let snapshot = status.snapshot();
     let metrics_snapshot = status.metrics_snapshot();
     let mut body = String::new();
     let _ = writeln!(
@@ -6017,7 +5837,7 @@ fn parse_admin_recordings_query(uri: &Uri) -> Result<AdminRecordingsQuery, Strin
                 query.offset = parse_admin_recordings_pagination(value, "offset")?;
             }
             "limit" => {
-                query.limit = parse_admin_recordings_pagination(value, "limit")?;
+                query.limit = Some(parse_admin_recordings_pagination(value, "limit")?);
             }
             "method" => {
                 let value = value.trim();
@@ -6091,9 +5911,14 @@ async fn admin_handler(
                 "method not allowed",
             ));
         }
+        let snapshot = state.status.snapshot().await;
         let recordings_totals =
-            recordings_totals_by_session(state.session_manager.as_ref(), &state.status).await;
-        return Ok(admin_metrics_response(&state.status, &recordings_totals));
+            recordings_totals_by_session(state.session_manager.as_ref(), &snapshot).await;
+        return Ok(admin_metrics_response(
+            &state.status,
+            &snapshot,
+            &recordings_totals,
+        ));
     }
 
     if path == "/_admin/status" {
@@ -6103,7 +5928,7 @@ async fn admin_handler(
                 "method not allowed",
             ));
         }
-        return Ok(admin_status_response(&state.status));
+        return Ok(admin_status_response(&state.status.snapshot().await));
     }
 
     if path == "/_admin/mode" {
@@ -6223,7 +6048,6 @@ async fn admin_handler(
 
                 match session_manager.create_session(&create_request.name).await {
                     Ok(()) => {
-                        state.status.invalidate_recordings_totals_cache();
                         let response = SessionResponse {
                             name: create_request.name,
                         };
@@ -6282,10 +6106,6 @@ async fn admin_handler(
             },
             hyper::Method::DELETE => match storage.delete_recording(recording_id).await {
                 Ok(true) => {
-                    if state.status.active_session() == session_name {
-                        state.status.decrement_active_session_recordings_total();
-                    }
-                    state.status.invalidate_recordings_totals_cache();
                     let mut response = Response::new(Full::new(Bytes::new()));
                     *response.status_mut() = StatusCode::NO_CONTENT;
                     Ok(response)
@@ -6492,29 +6312,7 @@ async fn admin_handler(
         )
         .await
         {
-            Ok(result) => {
-                state.status.invalidate_recordings_totals_cache();
-                if state.status.active_session() == session_name {
-                    let active_storage = {
-                        let session_runtime = state
-                            .session_runtime
-                            .read()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner());
-                        session_runtime.storage.clone()
-                    };
-                    if let Some(active_storage) = active_storage {
-                        match active_storage.count_recordings().await {
-                            Ok(total) => state.status.set_active_session_recordings_total(total),
-                            Err(err) => {
-                                tracing::debug!(
-                                    "failed to refresh active session recording count after import for `{session_name}`: {err}"
-                                );
-                            }
-                        }
-                    }
-                }
-                Ok(admin_json_response(StatusCode::OK, &result))
-            }
+            Ok(result) => Ok(admin_json_response(StatusCode::OK, &result)),
             Err(err) => Ok(admin_error_response(
                 status_for_session_import_error(&err),
                 err.to_string(),
@@ -6562,12 +6360,6 @@ async fn admin_handler(
                     }
                 };
 
-                if state.status.active_session() == session_name {
-                    state
-                        .status
-                        .set_active_session_recordings_total(remaining_recordings);
-                }
-                state.status.invalidate_recordings_totals_cache();
                 let response = AdminSessionPruneResponse {
                     session: session_name.to_owned(),
                     deleted_recordings,
@@ -6609,24 +6401,12 @@ async fn admin_handler(
 
         return match session_manager.open_session_storage(session_name).await {
             Ok(storage) => {
-                let recordings_total = match storage.count_recordings().await {
-                    Ok(total) => total,
-                    Err(err) => {
-                        tracing::debug!(
-                            "failed to count recordings while activating session `{session_name}`: {err}"
-                        );
-                        0
-                    }
-                };
                 let mut session_runtime = state
                     .session_runtime
                     .write()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 session_runtime.active_session = session_name.to_owned();
                 session_runtime.storage = Some(storage);
-                state
-                    .status
-                    .set_active_session_recordings_total(recordings_total);
                 let response = SessionResponse {
                     name: session_name.to_owned(),
                 };
@@ -6668,7 +6448,6 @@ async fn admin_handler(
 
         return match session_manager.delete_session(session_name).await {
             Ok(()) => {
-                state.status.invalidate_recordings_totals_cache();
                 let mut response = Response::new(Full::new(Bytes::new()));
                 *response.status_mut() = StatusCode::NO_CONTENT;
                 Ok(response)
@@ -6947,7 +6726,7 @@ mod tests {
     use super::{
         CacheLogOutcome, ProxyRoute, REDACTION_PLACEHOLDER, connect_tunnel_target,
         emit_proxy_request_log, format_request_url_for_logging, format_route_ref,
-        forward_proxy_upstream_uri, lookup_recording_for_request_with_subset_limit, mode_log_label,
+        forward_proxy_upstream_uri, lookup_recording_for_request, mode_log_label,
         normalize_tunneled_https_request_uri, redact_recording_body_json, redact_recording_headers,
         redact_recording_request_uri, request_runtime_config_for_path,
         reserve_delay_for_bucket_with_limits, resolve_request_url_log_mode, sanitize_match_key,
@@ -7915,7 +7694,7 @@ ca_key = "{}"
     }
 
     #[tokio::test]
-    async fn subset_lookup_fallback_scan_returns_newest_matching_recording() {
+    async fn subset_lookup_returns_newest_matching_recording() {
         let temp_dir = tempfile::tempdir().unwrap();
         let storage = Storage::open(temp_dir.path().join("recordings.db")).unwrap();
 
@@ -7945,16 +7724,11 @@ ca_key = "{}"
 
         let route_match: RouteMatchConfig = toml::from_str("query = \"subset\"\n").unwrap();
         let request_uri: hyper::Uri = "http://example.com/api?a=1&b=2&c=3".parse().unwrap();
-        let fetched = lookup_recording_for_request_with_subset_limit(
-            &storage,
-            Some(&route_match),
-            &request_uri,
-            "same-key",
-            2,
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let fetched =
+            lookup_recording_for_request(&storage, Some(&route_match), &request_uri, "same-key")
+                .await
+                .unwrap()
+                .unwrap();
 
         assert_eq!(fetched.recording.request_uri, "/api?a=1&b=2");
         assert_eq!(fetched.recording.response_body, b"newer-matching");

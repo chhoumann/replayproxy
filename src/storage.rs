@@ -8,14 +8,20 @@ use std::{
 };
 
 use anyhow::Context as _;
-use rusqlite::{Connection, OpenFlags, params, params_from_iter, types::Value as SqlValue};
+use rusqlite::{
+    Connection, OpenFlags, limits::Limit, params, params_from_iter, types::Value as SqlValue,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{config::Config, matching, session};
 
 const SCHEMA_VERSION: i32 = 9;
-const SQLITE_MAX_BIND_PARAMS: usize = 999;
-const QUERY_SUBSET_CHUNK_SIZE: usize = SQLITE_MAX_BIND_PARAMS - 1;
+
+fn variable_limit(conn: &Connection) -> anyhow::Result<usize> {
+    Ok(usize::try_from(
+        conn.limit(Limit::SQLITE_LIMIT_VARIABLE_NUMBER)?,
+    )?)
+}
 
 #[derive(Debug, Clone)]
 pub struct Storage {
@@ -433,6 +439,38 @@ impl Storage {
         .context("join get_recordings_by_match_key task")?
     }
 
+    /// Keep a single SQLite read snapshot while streaming recordings in export order.
+    pub(crate) fn for_each_recording_blocking(
+        &self,
+        mut visit: impl FnMut(
+            i64,
+            Recording,
+            String,
+            Vec<ResponseChunk>,
+            Vec<WebSocketFrame>,
+        ) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let conn = self.connections.get()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, match_key, request_method, request_uri, request_headers_json,
+                    request_body, response_status, response_headers_json, response_trailers_json,
+                    response_body, created_at_unix_ms, request_query_norm
+             FROM recordings ORDER BY id",
+        )?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let id = row.get(0)?;
+            visit(
+                id,
+                deserialize_recording_at(row, 1)?,
+                row.get(11)?,
+                get_response_chunks_blocking(&conn, id)?,
+                get_websocket_frames_blocking(&conn, id)?,
+            )?;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn get_recording_with_query_norm(
         &self,
         recording_id: i64,
@@ -461,7 +499,7 @@ impl Storage {
     ) -> anyhow::Result<Vec<ResponseChunk>> {
         let connections = self.connections.clone();
         tokio::task::spawn_blocking(move || {
-            get_response_chunks_blocking(&connections, recording_id)
+            get_response_chunks_blocking(&*connections.get()?, recording_id)
         })
         .await
         .context("join get_response_chunks task")?
@@ -473,7 +511,7 @@ impl Storage {
     ) -> anyhow::Result<Vec<WebSocketFrame>> {
         let connections = self.connections.clone();
         tokio::task::spawn_blocking(move || {
-            get_websocket_frames_blocking(&connections, recording_id)
+            get_websocket_frames_blocking(&*connections.get()?, recording_id)
         })
         .await
         .context("join get_websocket_frames task")?
@@ -566,9 +604,10 @@ impl Storage {
     pub async fn list_recordings(
         &self,
         offset: usize,
-        limit: usize,
+        limit: impl Into<Option<usize>>,
     ) -> anyhow::Result<Vec<RecordingSummary>> {
-        if limit == 0 {
+        let limit = limit.into();
+        if limit == Some(0) {
             return Ok(Vec::new());
         }
 
@@ -583,9 +622,10 @@ impl Storage {
         &self,
         search: RecordingSearch,
         offset: usize,
-        limit: usize,
+        limit: impl Into<Option<usize>>,
     ) -> anyhow::Result<Vec<RecordingSummary>> {
-        if limit == 0 {
+        let limit = limit.into();
+        if limit == Some(0) {
             return Ok(Vec::new());
         }
 
@@ -706,17 +746,21 @@ fn open_connection(path: &Path) -> anyhow::Result<Connection> {
         | OpenFlags::SQLITE_OPEN_CREATE
         | OpenFlags::SQLITE_OPEN_URI
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let conn = Connection::open_with_flags(path, flags)
+    let mut conn = Connection::open_with_flags(path, flags)
         .with_context(|| format!("open sqlite {}", path.display()))?;
 
+    // Replace rusqlite's default five-second timeout before any locking PRAGMA.
+    conn.busy_handler(Some(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        true
+    }))
+    .context("install SQLite busy handler")?;
     conn.pragma_update(None, "journal_mode", "WAL")
         .context("set PRAGMA journal_mode=WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")
         .context("set PRAGMA synchronous=NORMAL")?;
     conn.pragma_update(None, "foreign_keys", "ON")
         .context("set PRAGMA foreign_keys=ON")?;
-    conn.busy_timeout(std::time::Duration::from_secs(5))
-        .context("set sqlite busy_timeout")?;
 
     Ok(conn)
 }
@@ -1622,10 +1666,9 @@ fn insert_websocket_frames_blocking(
 }
 
 fn get_response_chunks_blocking(
-    connections: &ConnectionPool,
+    conn: &Connection,
     recording_id: i64,
 ) -> anyhow::Result<Vec<ResponseChunk>> {
-    let conn = connections.get()?;
     let mut stmt = conn
         .prepare(
             r#"
@@ -1669,10 +1712,9 @@ fn get_response_chunks_blocking(
 }
 
 fn get_websocket_frames_blocking(
-    connections: &ConnectionPool,
+    conn: &Connection,
     recording_id: i64,
 ) -> anyhow::Result<Vec<WebSocketFrame>> {
-    let conn = connections.get()?;
     let mut stmt = conn
         .prepare(
             r#"
@@ -1736,9 +1778,14 @@ fn normalized_query_from_request_uri(uri: &str) -> String {
     matching::normalized_query_fingerprint(recording_query_from_uri(uri))
 }
 
-fn validate_pagination(offset: usize, limit: usize) -> anyhow::Result<(i64, i64)> {
+fn validate_pagination(offset: usize, limit: Option<usize>) -> anyhow::Result<(i64, i64)> {
     let offset = i64::try_from(offset).context("pagination offset exceeds sqlite range")?;
-    let limit = i64::try_from(limit).context("pagination limit exceeds sqlite range")?;
+    // SQLite treats a negative LIMIT as unrestricted and still applies OFFSET.
+    let limit = limit
+        .map(i64::try_from)
+        .transpose()
+        .context("pagination limit exceeds sqlite range")?
+        .unwrap_or(-1);
     Ok((offset, limit))
 }
 
@@ -1988,7 +2035,7 @@ fn try_find_subset_match_with_query_param_index(
         .checked_mul(2)
         .and_then(|count| count.checked_add(2))
         .context("subset index lookup bind parameter count overflow")?;
-    if required_bind_params > SQLITE_MAX_BIND_PARAMS {
+    if required_bind_params > variable_limit(conn)? {
         return Ok(None);
     }
 
@@ -2167,7 +2214,13 @@ fn get_latest_recording_with_id_by_match_key_and_query_subset_blocking(
     let conn = connections.get()?;
     let mut latest: Option<StoredRecording> = None;
 
-    for subset_chunk in subset_query_normalizations.chunks(QUERY_SUBSET_CHUNK_SIZE) {
+    // Reserve ?1 for match_key on every statement.
+    let chunk_size = variable_limit(&conn)?.saturating_sub(1);
+    anyhow::ensure!(
+        chunk_size > 0,
+        "SQLite requires at least two bindings for subset lookup"
+    );
+    for subset_chunk in subset_query_normalizations.chunks(chunk_size) {
         let maybe_row = get_latest_recording_for_subset_chunk(&conn, match_key, subset_chunk)?;
         if let Some(recording) = maybe_row {
             match latest.as_ref() {
@@ -3227,8 +3280,23 @@ max_age_hours = 1
         );
     }
 
+    #[test]
+    fn sweep_writer_waits_for_sqlite_lock_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("busy.db");
+        let locker = super::open_connection(&path).unwrap();
+        let writer = super::open_connection(&path).unwrap();
+        locker.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(5200));
+            locker.execute_batch("COMMIT").unwrap();
+        });
+        writer.execute_batch("BEGIN IMMEDIATE; COMMIT").unwrap();
+        release.join().unwrap();
+    }
+
     #[tokio::test]
-    async fn subset_lookup_returns_newest_matching_recording() {
+    async fn sweep_subset_lookup_obeys_connection_variable_limit() {
         let temp_dir = tempfile::tempdir().unwrap();
         let storage = Storage::open(temp_dir.path().join("recordings.db")).unwrap();
 
@@ -3257,11 +3325,16 @@ max_age_hours = 1
         base.created_at_unix_ms += 1;
         storage.insert_recording(base).await.unwrap();
 
-        let subset_query_norms = matching::subset_query_candidate_fingerprints_with_limit(
-            Some("a=1&b=2&c=3"),
-            usize::MAX,
-        )
-        .unwrap();
+        storage
+            .connections
+            .get()
+            .unwrap()
+            .set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_VARIABLE_NUMBER, 4)
+            .unwrap();
+        let subset_query_norms = ["", "a=1", "b=2", "a=1&b=2"]
+            .into_iter()
+            .map(matching::normalize_stored_query_norm_to_fingerprint)
+            .collect();
         let fetched = storage
             .get_latest_recording_by_match_key_and_query_subset("same-key", subset_query_norms)
             .await
@@ -3563,11 +3636,10 @@ max_age_hours = 1
             .unwrap();
         assert_eq!(query_param_index_table_exists, 1);
 
-        let subset_query_norms = matching::subset_query_candidate_fingerprints_with_limit(
-            Some("a=1&b=2&c=3"),
-            usize::MAX,
-        )
-        .unwrap();
+        let subset_query_norms = ["", "a=1", "b=2", "a=1&b=2"]
+            .into_iter()
+            .map(matching::normalize_stored_query_norm_to_fingerprint)
+            .collect();
         let fetched = storage
             .get_latest_recording_by_match_key_and_query_subset("legacy-key", subset_query_norms)
             .await

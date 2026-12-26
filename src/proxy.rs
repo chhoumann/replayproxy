@@ -262,6 +262,11 @@ pub async fn serve(config: &Config) -> anyhow::Result<ProxyHandle> {
                             continue;
                         }
                     };
+                    // The end of a recorded response is written separately from its headers or earlier
+                    // chunks. Nagle's algorithm would hold that write until the client's delayed ACK.
+                    if let Err(err) = stream.set_nodelay(true) {
+                        tracing::debug!("failed to set TCP_NODELAY: {err}");
+                    }
                     let io = TokioIo::new(stream);
                     let state = Arc::clone(&state);
                     let status = Arc::clone(&state.status);
@@ -3728,7 +3733,7 @@ async fn handle_proxy_request(
     if !has_on_response_transform {
         let body = match capture {
             Some(capture) => {
-                RecordingTeeBody::wrap(body, capture(&parts), max_body_bytes, &state.commits)
+                RecordingTeeBody::wrap(body, capture(&parts), max_body_bytes, &state.commits).await
             }
             None => boxed_incoming(body),
         };
@@ -3849,7 +3854,7 @@ async fn handle_proxy_request(
         capture.draft.recording.response_body = body_bytes.to_vec();
         capture.draft.recording.response_trailers = header_map_to_vec(&trailers);
         capture.draft.chunks = response_chunks;
-        capture.finish(&state.commits);
+        let _ = capture.finish(&state.commits).await;
     }
 
     respond!(
@@ -4011,6 +4016,12 @@ async fn response_from_stored_recording(
     response_from_recording(recording, response_chunks, preserve_timing)
 }
 
+/// These responses never carry a body, so Content-Length describes the resource and the recorded
+/// value must be replayed as is (RFC 9110 sections 8.6 and 15.4.5).
+fn is_bodiless(request_method: &str, response_status: u16) -> bool {
+    request_method.eq_ignore_ascii_case("HEAD") || matches!(response_status, 100..=199 | 204 | 304)
+}
+
 fn response_from_recording(
     recording: Recording,
     response_chunks: Option<Vec<ResponseChunk>>,
@@ -4024,10 +4035,7 @@ fn response_from_recording(
         response_body,
         ..
     } = recording;
-    // These responses never carry a body, so Content-Length describes the resource and the
-    // recorded value must be replayed as is (RFC 9110 sections 8.6 and 15.4.5).
-    let bodiless = request_method.eq_ignore_ascii_case("HEAD")
-        || matches!(response_status, 100..=199 | 204 | 304);
+    let bodiless = is_bodiless(&request_method, response_status);
     let body_len = response_body.len();
     let response_chunks =
         response_chunks.filter(|chunks| crate::storage::valid_chunk_boundaries(chunks, body_len));

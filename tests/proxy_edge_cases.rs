@@ -499,3 +499,189 @@ async fn encoded_responses_replay_byte_for_byte_without_redaction() {
         proxy.shutdown().await;
     }
 }
+
+/// Serves one connection: reads the request, then writes `parts`, waiting for `gate` before every
+/// part except the first. Dropping the gate's sender skips the remaining parts.
+async fn spawn_raw_upstream(
+    parts: Vec<&'static str>,
+    mut gate: tokio::sync::mpsc::Receiver<()>,
+) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let mut request = Vec::new();
+        while !contains(&request, b"\r\n\r\n") {
+            assert_ne!(socket.read_buf(&mut request).await.unwrap(), 0);
+        }
+        for (index, part) in parts.into_iter().enumerate() {
+            if index > 0 && gate.recv().await.is_none() {
+                break;
+            }
+            socket.write_all(part.as_bytes()).await.unwrap();
+        }
+        // Resolves once the proxy drops the connection.
+        let _ = socket.read_to_end(&mut Vec::new()).await;
+    });
+    (addr, server)
+}
+
+/// The next request can only miss the recording if the client saw the whole response first. Hold
+/// the SQLite writer lock, so the recording cannot be saved, and check that the client does not
+/// have the whole response either.
+async fn assert_response_completes_only_after_save(
+    method: Method,
+    upstream_response: &'static str,
+    route_options: &str,
+) {
+    let storage = tempfile::tempdir().unwrap();
+    let (_gate, gate) = tokio::sync::mpsc::channel(1);
+    let (upstream, server) = spawn_raw_upstream(vec![upstream_response], gate).await;
+    let route = format!(
+        "[[routes]]\npath_prefix = \"/\"\nupstream = \"http://{upstream}\"\n{route_options}"
+    );
+    let proxy = serve(&proxy_config(storage.path(), "passthrough-cache", &route)).await;
+    let writer = Connection::open(storage.path().join("default/recordings.db")).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    let client = client();
+    let fetch = || async {
+        let request = Request::builder()
+            .method(method.clone())
+            .uri(format!("http://{}/once", proxy.listen_addr))
+            .body(Full::default())
+            .unwrap();
+        let response = client.request(request).await.unwrap();
+        let status = response.status();
+        (
+            status,
+            response.into_body().collect().await.unwrap().to_bytes(),
+        )
+    };
+    {
+        let mut first = std::pin::pin!(fetch());
+        assert!(
+            timeout(Duration::from_millis(300), &mut first)
+                .await
+                .is_err(),
+            "client had the complete response before the recording was saved: {upstream_response:?}"
+        );
+        writer.execute_batch("COMMIT").unwrap();
+        let first = first.await;
+
+        // The upstream serves one connection only, so this has to come from the recording.
+        server.abort();
+        assert_eq!(fetch().await, first, "{upstream_response:?}");
+    }
+    proxy.shutdown().await;
+}
+
+#[tokio::test]
+async fn fixed_length_response_completes_only_after_save() {
+    let response = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
+    assert_response_completes_only_after_save(Method::GET, response, "").await;
+}
+
+#[tokio::test]
+async fn chunked_response_completes_only_after_save() {
+    let response = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+    assert_response_completes_only_after_save(Method::GET, response, "").await;
+}
+
+#[tokio::test]
+async fn bodiless_responses_complete_only_after_save() {
+    let no_content = "HTTP/1.1 204 No Content\r\n\r\n";
+    let head = "HTTP/1.1 200 OK\r\nContent-Length: 4096\r\n\r\n";
+    tokio::join!(
+        assert_response_completes_only_after_save(Method::GET, no_content, ""),
+        assert_response_completes_only_after_save(Method::HEAD, head, ""),
+    );
+}
+
+#[cfg(feature = "scripting")]
+#[tokio::test]
+async fn scripted_response_completes_only_after_save() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("on_response.lua");
+    std::fs::write(&script, "function transform(response) end").unwrap();
+    let transform = format!(
+        "[routes.transform]\non_response = \"{}\"\n",
+        script.display()
+    );
+    let response = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhello";
+    assert_response_completes_only_after_save(Method::GET, response, &transform).await;
+}
+
+#[tokio::test]
+async fn failed_save_still_delivers_the_complete_response() {
+    let storage = tempfile::tempdir().unwrap();
+    let (upstream, _) = spawn_upstream(Arc::new(|_| Response::new("hello".into()))).await;
+    let route = format!("[[routes]]\npath_prefix = \"/\"\nupstream = \"http://{upstream}\"\n");
+    let proxy = serve(&proxy_config(storage.path(), "record", &route)).await;
+    Connection::open(storage.path().join("default/recordings.db"))
+        .unwrap()
+        .execute_batch("DROP TABLE recordings")
+        .unwrap();
+
+    let uri = format!("http://{}/", proxy.listen_addr).parse().unwrap();
+    let response = client().get(uri).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.into_body().collect().await.unwrap().to_bytes(),
+        "hello"
+    );
+    proxy.shutdown().await;
+}
+
+/// Reads the first chunk and disconnects. The upstream has already ended the response only if
+/// `ended`, in which case the save is blocked while the client leaves.
+async fn recordings_after_client_disconnect(ended: bool) -> Vec<Vec<u8>> {
+    let storage = tempfile::tempdir().unwrap();
+    let (gate, gate_rx) = tokio::sync::mpsc::channel(1);
+    let first = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n";
+    let (upstream, server) = spawn_raw_upstream(vec![first, "0\r\n\r\n"], gate_rx).await;
+    let route = format!("[[routes]]\npath_prefix = \"/\"\nupstream = \"http://{upstream}\"\n");
+    let proxy = serve(&proxy_config(storage.path(), "record", &route)).await;
+    let writer = Connection::open(storage.path().join("default/recordings.db")).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    let mut socket = TcpStream::connect(proxy.listen_addr).await.unwrap();
+    socket
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    let mut received = Vec::new();
+    while !contains(&received, b"hello") {
+        assert_ne!(socket.read_buf(&mut received).await.unwrap(), 0);
+    }
+    if ended {
+        gate.send(()).await.unwrap();
+        let end = timeout(Duration::from_millis(300), async {
+            while !contains(&received, b"0\r\n\r\n") {
+                assert_ne!(socket.read_buf(&mut received).await.unwrap(), 0);
+            }
+        });
+        assert!(end.await.is_err(), "the response ended before the save");
+    }
+    drop(socket);
+    if !ended {
+        drop(gate);
+        timeout(Duration::from_secs(5), server)
+            .await
+            .expect("proxy kept reading the upstream after the client left")
+            .unwrap();
+    }
+    writer.execute_batch("COMMIT").unwrap();
+    proxy.shutdown().await;
+    stored_response_bodies(storage.path())
+}
+
+#[tokio::test]
+async fn client_disconnect_keeps_only_complete_recordings() {
+    let (complete, partial) = tokio::join!(
+        recordings_after_client_disconnect(true),
+        recordings_after_client_disconnect(false),
+    );
+    assert_eq!(complete, [b"hello"]);
+    assert!(partial.is_empty(), "a partial response was recorded");
+}

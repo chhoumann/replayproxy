@@ -10542,7 +10542,8 @@ preserve_timing = true
     })
     .await
     .expect("record mode buffered the first event behind the blocked second event");
-    // Hold the writer across EOF. Delivery must finish while SQLite is blocked.
+    // Hold the writer across EOF. The last event must arrive while SQLite is blocked, but the end of
+    // the response must wait, so the client cannot replay it before it is saved.
     let writer = Connection::open(dir.path().join("default/recordings.db")).unwrap();
     writer.execute_batch("BEGIN IMMEDIATE").unwrap();
     release.send(()).unwrap();
@@ -10551,10 +10552,15 @@ preserve_timing = true
             body.frame().await.unwrap().unwrap().into_data().unwrap(),
             "data: b\n\n"
         );
-        assert!(body.frame().await.is_none());
     })
     .await
     .expect("event delivery waited for SQLite");
+    assert!(
+        timeout(Duration::from_millis(100), body.frame())
+            .await
+            .is_err(),
+        "the response ended before the recording was saved"
+    );
     let mut drain = std::pin::pin!(proxy.shutdown());
     assert!(
         timeout(Duration::from_millis(100), &mut drain)
@@ -10564,6 +10570,7 @@ preserve_timing = true
     );
     writer.execute_batch("COMMIT").unwrap();
     drain.await;
+    assert!(body.frame().await.is_none());
     server.await.unwrap();
     let proxy = replayproxy::proxy::serve(&config("replay")).await.unwrap();
     let res = client

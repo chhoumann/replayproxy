@@ -30,7 +30,7 @@ use hyper::{
     body::{Frame, Incoming},
     header::{self, HeaderName, HeaderValue},
     http::uri::Authority,
-    service::service_fn,
+    service::{Service, service_fn},
 };
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::{
@@ -269,25 +269,26 @@ pub async fn serve(config: &Config) -> anyhow::Result<ProxyHandle> {
                     let io = TokioIo::new(stream);
                     let state = Arc::clone(&state);
                     let status = Arc::clone(&state.status);
+                    let stop = state.connection_shutdown.subscribe();
                     tokio::spawn(async move {
                         let _connection_guard = ActiveConnectionGuard::new(status);
                         let service = service_fn(move |req| proxy_handler(req, Arc::clone(&state)));
-                        let builder = ConnectionBuilder::new(TokioExecutor::new());
-                        if let Err(err) = builder
-                            .serve_connection_with_upgrades(io, service)
-                            .await
-                        {
+                        if let Err(err) = serve_connection(io, service, stop).await {
                             tracing::debug!("connection error: {err}");
                         }
                     });
                 }
             }
         }
+        drop(listener);
+        state.connection_shutdown.send_replace(true);
         // A relay holds its receiver through the final SQLite write, even on peer close.
         state.websocket_shutdown.send_replace(true);
         tokio::join!(
             state.websocket_shutdown.closed(),
-            state.recording_tasks.shutdown()
+            state
+                .recording_tasks
+                .shutdown(state.connection_shutdown.closed())
         );
     });
 
@@ -2127,6 +2128,8 @@ fn absolute_watch_path(path: &std::path::Path) -> PathBuf {
 #[derive(Debug)]
 struct ProxyState {
     recording_tasks: RecordingTasks,
+    /// Each client connection holds a receiver until it has ended.
+    connection_shutdown: watch::Sender<bool>,
     websocket_shutdown: watch::Sender<bool>,
     runtime_config: SharedRuntime,
     client: HttpClient,
@@ -2157,6 +2160,7 @@ impl ProxyState {
     ) -> Self {
         Self {
             recording_tasks: RecordingTasks::default(),
+            connection_shutdown: watch::Sender::new(false),
             websocket_shutdown: watch::Sender::new(false),
             runtime_config,
             client,
@@ -2716,6 +2720,28 @@ fn grpc_uncompressed_message_frames(body: &[u8]) -> anyhow::Result<Vec<&[u8]>> {
     }
 
     Ok(frames)
+}
+
+/// After the stop signal, the connection takes no new requests and ends once the running ones have.
+async fn serve_connection<I, S>(
+    io: I,
+    service: S,
+    mut stop: watch::Receiver<bool>,
+) -> Result<(), Box<dyn StdError + Send + Sync>>
+where
+    I: hyper::rt::Read + hyper::rt::Write + Unpin + Send + 'static,
+    S: Service<Request<Incoming>, Response = Response<ProxyBody>, Error = Infallible>,
+    S::Future: Send + 'static,
+{
+    let builder = ConnectionBuilder::new(TokioExecutor::new());
+    let mut connection = std::pin::pin!(builder.serve_connection_with_upgrades(io, service));
+    tokio::select! {
+        result = connection.as_mut() => return result,
+        _ = async { stop.wait_for(|stopped| *stopped).await.is_ok() } => {
+            connection.as_mut().graceful_shutdown();
+        }
+    }
+    connection.await
 }
 
 async fn proxy_handler(
@@ -4854,6 +4880,7 @@ async fn mitm_upgraded_connection(
 
     let io = TokioIo::new(tls_stream);
     let service_connect_authority = connect_authority.clone();
+    let stop = state.connection_shutdown.subscribe();
     let service = service_fn(move |req| {
         let state = Arc::clone(&state);
         let connect_authority = service_connect_authority.clone();
@@ -4862,9 +4889,7 @@ async fn mitm_upgraded_connection(
             Ok::<_, Infallible>(response)
         }
     });
-    let builder = ConnectionBuilder::new(TokioExecutor::new());
-    builder
-        .serve_connection_with_upgrades(io, service)
+    serve_connection(io, service, stop)
         .await
         .map_err(|err| anyhow::anyhow!("serve CONNECT tunneled HTTP session: {err}"))?;
     Ok(())

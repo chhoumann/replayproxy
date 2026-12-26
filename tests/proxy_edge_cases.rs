@@ -827,6 +827,92 @@ async fn shutdown_keeps_a_response_whose_client_waits_after_the_last_event() {
     shutdown_during_the_last_event(false).await;
 }
 
+enum OpenConnection {
+    Http1(TcpStream),
+    Http2(hyper::client::conn::http2::SendRequest<Full<Bytes>>),
+}
+
+impl OpenConnection {
+    /// Whether the proxy answers another request on this connection.
+    async fn is_answered(&mut self) -> bool {
+        match self {
+            Self::Http1(socket) => {
+                let request = b"GET /next HTTP/1.1\r\nHost: localhost\r\n\r\n";
+                let _ = socket.write_all(request).await;
+                let mut received = Vec::new();
+                // A closed connection reads as end of file or a reset.
+                while socket
+                    .read_buf(&mut received)
+                    .await
+                    .is_ok_and(|len| len > 0)
+                {
+                    if received.ends_with(b"ok") {
+                        return true;
+                    }
+                }
+                false
+            }
+            Self::Http2(client) => {
+                let request = Request::get("http://localhost/next").body(Full::default());
+                match client.send_request(request.unwrap()).await {
+                    Ok(response) => response.into_body().collect().await.is_ok(),
+                    Err(_) => false,
+                }
+            }
+        }
+    }
+}
+
+async fn assert_shutdown_refuses_requests_on_an_open_connection(http2: bool) {
+    let storage = tempfile::tempdir().unwrap();
+    let (gate, gate_rx) = tokio::sync::mpsc::channel(1);
+    let (held, _server) = spawn_raw_upstream(vec![FIRST_CHUNK, "0\r\n\r\n"], gate_rx).await;
+    let (upstream, seen) = spawn_upstream(Arc::new(|_| Response::new("ok".into()))).await;
+    let route = format!(
+        "[[routes]]\npath_exact = \"/\"\nupstream = \"http://{held}\"\n\
+         [[routes]]\npath_prefix = \"/next\"\nupstream = \"http://{upstream}\"\n"
+    );
+    let proxy = serve(&proxy_config(storage.path(), "record", &route)).await;
+    let mut running = read_first_chunk(proxy.listen_addr).await;
+    let socket = TcpStream::connect(proxy.listen_addr).await.unwrap();
+    let mut open = if http2 {
+        let (client, connection) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(socket))
+                .await
+                .unwrap();
+        tokio::spawn(connection);
+        OpenConnection::Http2(client)
+    } else {
+        OpenConnection::Http1(socket)
+    };
+    assert!(open.is_answered().await);
+
+    let shutdown = tokio::spawn(proxy.shutdown());
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !open.is_answered().await,
+        "answered a new request after the stop signal"
+    );
+    assert_eq!(seen.lock().unwrap().len(), 1);
+
+    gate.send(()).await.unwrap();
+    let mut rest = Vec::new();
+    running.read_to_end(&mut rest).await.unwrap();
+    assert!(contains(&rest, b"0\r\n\r\n"), "cut off a running response");
+    shutdown.await.unwrap();
+    assert_eq!(stored_response_bodies(storage.path()).len(), 2);
+}
+
+#[tokio::test]
+async fn shutdown_refuses_requests_on_an_open_http1_connection() {
+    assert_shutdown_refuses_requests_on_an_open_connection(false).await;
+}
+
+#[tokio::test]
+async fn shutdown_refuses_requests_on_an_open_http2_connection() {
+    assert_shutdown_refuses_requests_on_an_open_connection(true).await;
+}
+
 /// One Ctrl-C often stops the upstream too. Its closed connection must not look like the end.
 async fn assert_shutdown_drops_a_response_cut_off_by_the_upstream(route_options: &str) {
     let storage = tempfile::tempdir().unwrap();

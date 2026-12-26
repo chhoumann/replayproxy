@@ -827,6 +827,75 @@ async fn shutdown_keeps_a_response_whose_client_waits_after_the_last_event() {
     shutdown_during_the_last_event(false).await;
 }
 
+/// One Ctrl-C often stops the upstream too. Its closed connection must not look like the end.
+async fn assert_shutdown_drops_a_response_cut_off_by_the_upstream(route_options: &str) {
+    let storage = tempfile::tempdir().unwrap();
+    let (gate, gate_rx) = tokio::sync::mpsc::channel(1);
+    let first = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nhello";
+    let (upstream, server) = spawn_raw_upstream(vec!["", first, ""], gate_rx).await;
+    let route = format!(
+        "[[routes]]\npath_prefix = \"/\"\nupstream = \"http://{upstream}\"\n{route_options}"
+    );
+    let proxy = serve(&proxy_config(storage.path(), "record", &route)).await;
+    let mut client = TcpStream::connect(proxy.listen_addr).await.unwrap();
+    client
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .await
+        .unwrap();
+    // The second message fits only once the upstream has the request.
+    gate.send(()).await.unwrap();
+    gate.send(()).await.unwrap();
+
+    let mut shutdown = std::pin::pin!(proxy.shutdown());
+    let early = timeout(Duration::from_millis(50), &mut shutdown).await;
+    assert!(early.is_err(), "shutdown did not wait for the response");
+    server.abort();
+    shutdown.await;
+    let stored = stored_response_bodies(storage.path());
+    assert!(
+        stored.is_empty(),
+        "a response cut off during shutdown was recorded as complete"
+    );
+}
+
+#[tokio::test]
+async fn shutdown_drops_a_response_cut_off_by_the_upstream() {
+    assert_shutdown_drops_a_response_cut_off_by_the_upstream("").await;
+}
+
+#[cfg(feature = "scripting")]
+#[tokio::test]
+async fn shutdown_drops_a_scripted_response_cut_off_by_the_upstream() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = dir.path().join("on_response.lua");
+    std::fs::write(&script, "function transform(response) end").unwrap();
+    let transform = format!(
+        "[routes.transform]\non_response = \"{}\"\n",
+        script.display()
+    );
+    assert_shutdown_drops_a_response_cut_off_by_the_upstream(&transform).await;
+}
+
+#[tokio::test]
+async fn shutdown_does_not_wait_for_a_lock_to_save_a_response_that_ended_after_it() {
+    let storage = tempfile::tempdir().unwrap();
+    let (gate, gate_rx) = tokio::sync::mpsc::channel(1);
+    let (upstream, _server) = spawn_raw_upstream(vec![FIRST_CHUNK, "0\r\n\r\n"], gate_rx).await;
+    let route = format!("[[routes]]\npath_prefix = \"/\"\nupstream = \"http://{upstream}\"\n");
+    let proxy = serve(&proxy_config(storage.path(), "record", &route)).await;
+    let _client = read_first_chunk(proxy.listen_addr).await;
+    let writer = Connection::open(storage.path().join("default/recordings.db")).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    let mut shutdown = std::pin::pin!(proxy.shutdown());
+    let early = timeout(Duration::from_millis(50), &mut shutdown).await;
+    assert!(early.is_err(), "shutdown did not wait for the response");
+    gate.send(()).await.unwrap();
+    timeout(Duration::from_secs(5), &mut shutdown)
+        .await
+        .expect("shutdown waited for a lock that may never clear");
+}
+
 #[tokio::test]
 async fn shutdown_does_not_wait_for_a_silent_upstream_after_the_client_left() {
     let response = abandon_response(FIRST_CHUNK, &["0\r\n\r\n"]).await;

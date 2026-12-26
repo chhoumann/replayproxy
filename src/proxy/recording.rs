@@ -3,7 +3,7 @@ use std::{
     error::Error as StdError,
     future::{Future as _, poll_fn},
     pin::Pin,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     task::{Context, Poll},
     time::{Duration, Instant},
 };
@@ -108,6 +108,8 @@ impl FinalRecording {
 pub(super) struct RecordingTasks {
     responses: TaskTracker,
     saves: TaskTracker,
+    /// Set by the stop signal.
+    stop_at: Arc<OnceLock<Instant>>,
 }
 
 impl RecordingTasks {
@@ -117,8 +119,10 @@ impl RecordingTasks {
     }
 
     /// A client may already have the last event of a response that the upstream is about to end, so
-    /// responses get the same time for that as when a client leaves. Started saves always finish.
+    /// responses get the same time for that as when a client leaves. After it, their saves no longer
+    /// wait for locks of other processes. Saves that started before the stop signal always finish.
     pub async fn shutdown(&self) {
+        let _ = self.stop_at.set(Instant::now() + END_OF_STREAM_WAIT);
         self.responses.close();
         let _ = tokio::time::timeout(END_OF_STREAM_WAIT, self.responses.wait()).await;
         self.saves.close();
@@ -130,6 +134,7 @@ pub(super) struct Capture {
     pub draft: RecordingDraft,
     pub route: Arc<ProxyRoute>,
     pub storage: Storage,
+    pub has_end_marker: bool,
     /// Held until the recording is saved or dropped.
     pub _in_progress: TaskTrackerToken,
 }
@@ -138,17 +143,21 @@ impl Capture {
     /// Saves on a separate task, so a client that disconnects cannot cancel it. Await the handle
     /// before letting the client see the end of the response.
     pub fn finish(self, tasks: &RecordingTasks) -> JoinHandle<()> {
+        let stop_at = tasks.stop_at.get().copied();
         tasks.saves.spawn(async move {
-            if self.commit().await.is_err() {
+            // The upstream may be stopping together with the proxy.
+            if stop_at.is_some() && !self.has_end_marker {
+                tracing::warn!("{PROXY_STOPPED}");
+            } else if self.commit(stop_at).await.is_err() {
                 // Script failures may include unredacted input.
                 tracing::warn!("failed to finalize or persist recording");
             }
         })
     }
 
-    async fn commit(self) -> anyhow::Result<()> {
+    async fn commit(self, stop_at: Option<Instant>) -> anyhow::Result<()> {
         let finalized = self.draft.finalize(&self.route).await?;
-        self.storage.insert_final(finalized).await?;
+        self.storage.insert_final(finalized, stop_at).await?;
         Ok(())
     }
 }
@@ -160,6 +169,7 @@ impl Capture {
 const END_OF_STREAM_WAIT: Duration = Duration::from_millis(500);
 
 const CLIENT_LEFT: &str = "not recording: the client left before the end of the response";
+const PROXY_STOPPED: &str = "not recording: the proxy stopped before the end of the response";
 
 /// Whether the upstream marks the end of the body. Otherwise the body ends when the connection
 /// closes, which looks the same when the upstream crashes. Check before removing hop-by-hop headers.
@@ -205,12 +215,12 @@ impl RecordingTeeBody {
         capture: Capture,
         limit: usize,
         tasks: &RecordingTasks,
-        has_end_marker: bool,
     ) -> ProxyBody {
         let recording = &capture.draft.recording;
         let complete_after_headers =
             is_bodiless(&recording.request_method, recording.response_status)
                 || body.size_hint().exact() == Some(0);
+        let may_outlive_client = capture.has_end_marker;
         let mut tee = Self {
             body: Some(body),
             capture: Some(capture),
@@ -219,7 +229,7 @@ impl RecordingTeeBody {
             started_at: Instant::now(),
             limit,
             tasks: tasks.clone(),
-            may_outlive_client: has_end_marker,
+            may_outlive_client,
         };
         if complete_after_headers
             && let Some(frame) = poll_fn(|cx| Pin::new(&mut tee).poll_frame(cx)).await
@@ -374,8 +384,8 @@ impl Drop for RecordingTeeBody {
                 may_outlive_client: false,
             };
             runtime.spawn(rest.finish_without_client());
-        } else if self.tasks.responses.is_closed() {
-            tracing::warn!("not recording: the proxy stopped before the end of the response");
+        } else if self.tasks.stop_at.get().is_some() {
+            tracing::warn!("{PROXY_STOPPED}");
         } else {
             tracing::warn!("{CLIENT_LEFT}");
         }
@@ -440,6 +450,7 @@ mod tests {
         let capture = Capture {
             storage: storage.clone(),
             route: Arc::new(super::super::unmatched_fallback_route(RouteMode::Record)),
+            has_end_marker: true,
             _in_progress: RecordingTasks::default().start_response(),
             draft: RecordingDraft {
                 recording: Recording {
@@ -459,8 +470,7 @@ mod tests {
         };
         let body = response.into_body();
         let mut tee =
-            RecordingTeeBody::wrap(body, capture, usize::MAX, &RecordingTasks::default(), true)
-                .await;
+            RecordingTeeBody::wrap(body, capture, usize::MAX, &RecordingTasks::default()).await;
 
         upstream.send("first").await.unwrap();
         let frame = tee.frame().await.unwrap().unwrap();

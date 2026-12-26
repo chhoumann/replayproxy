@@ -285,8 +285,10 @@ pub async fn serve(config: &Config) -> anyhow::Result<ProxyHandle> {
         }
         // A relay holds its receiver through the final SQLite write, even on peer close.
         state.websocket_shutdown.send_replace(true);
-        state.websocket_shutdown.closed().await;
-        state.recording_tasks.shutdown().await;
+        tokio::join!(
+            state.websocket_shutdown.closed(),
+            state.recording_tasks.shutdown()
+        );
     });
 
     let (admin_shutdown_tx, admin_join) = if let Some(admin_listener) = admin_listener {
@@ -3136,7 +3138,7 @@ async fn handle_proxy_request(
                     let saved = match FinalRecording::new(recording, Vec::new(), None)
                         .redact(route.redact.as_ref())
                     {
-                        Ok(finalized) => storage.insert_final(finalized).await,
+                        Ok(finalized) => storage.insert_final(finalized, None).await,
                         Err(err) => Err(err),
                     };
                     match saved {
@@ -3645,9 +3647,10 @@ async fn handle_proxy_request(
         let request_body = body_bytes.to_vec();
         let route = Arc::clone(&route);
         let in_progress = state.recording_tasks.start_response();
-        move |parts: &hyper::http::response::Parts| Capture {
+        move |parts: &hyper::http::response::Parts, has_end_marker| Capture {
             storage,
             route,
+            has_end_marker,
             _in_progress: in_progress,
             draft: RecordingDraft {
                 recording: Recording {
@@ -3713,7 +3716,8 @@ async fn handle_proxy_request(
     let upstream_latency = upstream_started_at.elapsed();
 
     let (mut parts, body) = upstream_res.into_parts();
-    let has_end_marker = has_end_marker(parts.version, &parts.headers);
+    let has_end_marker =
+        hyper::body::Body::is_end_stream(&body) || has_end_marker(parts.version, &parts.headers);
     strip_hop_by_hop_headers(&mut parts.headers);
     let has_on_response_transform = route.transform.on_response.is_some();
 
@@ -3737,10 +3741,9 @@ async fn handle_proxy_request(
             Some(capture) => {
                 RecordingTeeBody::wrap(
                     body,
-                    capture(&parts),
+                    capture(&parts, has_end_marker),
                     max_body_bytes,
                     &state.recording_tasks,
-                    has_end_marker,
                 )
                 .await
             }
@@ -3859,7 +3862,7 @@ async fn handle_proxy_request(
     };
 
     if let Some(capture) = capture {
-        let mut capture = capture(&parts);
+        let mut capture = capture(&parts, has_end_marker);
         capture.draft.recording.response_body = body_bytes.to_vec();
         capture.draft.recording.response_trailers = header_map_to_vec(&trailers);
         capture.draft.chunks = response_chunks;

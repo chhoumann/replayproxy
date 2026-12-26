@@ -168,7 +168,7 @@ pub async fn import_session(
     for parsed_recording in parsed_import.recordings {
         let source = parsed_recording.source;
         let recording_id = storage
-            .insert_final(parsed_recording.recording)
+            .insert_final(parsed_recording.recording, None)
             .await
             .map_err(|err| {
                 SessionImportError::Internal(format!(

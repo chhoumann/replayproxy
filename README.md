@@ -116,7 +116,8 @@ body_json = ["$.customer.email"]
 - `[routes.redact]` adds rules for one route.
 - Rules cover requests and responses. A redacted response field stays redacted when replayed.
 - Matching uses the original values, so a route can match on a header that it redacts.
-- With `body_json` rules, compressed bodies are not recorded, because redaction cannot read them. replayproxy asks the API for uncompressed responses to avoid this.
+- With `body_json` rules, a body that redaction cannot read is not recorded, and a warning is logged. That includes compressed bodies, invalid or cut-off JSON, and newline-delimited JSON. replayproxy asks the API for uncompressed responses to avoid this.
+- `body_json` rules cover JSON bodies only. Other bodies, such as HTML pages, forms and event streams, are saved as they are, and so are WebSocket messages.
 - The config from `replayproxy init` starts with rules for the `Authorization`, `X-Api-Key` and `Cookie` headers. The Quickstart config has none.
 - The replacement text is `[REDACTED]` unless you set `placeholder`.
 

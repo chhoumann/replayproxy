@@ -685,3 +685,90 @@ async fn client_disconnect_keeps_only_complete_recordings() {
     assert_eq!(complete, [b"hello"]);
     assert!(partial.is_empty(), "a partial response was recorded");
 }
+
+/// Sends a request with `request_body`, gets `response_body` back, and returns the stored bodies.
+async fn record_with_body_json_rule(
+    request_body: &'static str,
+    response_type: Option<&'static str>,
+    response_body: &'static str,
+) -> Option<(Vec<u8>, Vec<u8>)> {
+    let storage = tempfile::tempdir().unwrap();
+    let (upstream, _) = spawn_upstream(Arc::new(move |_| {
+        let mut response = Response::new(response_body.into());
+        if let Some(response_type) = response_type {
+            response.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static(response_type),
+            );
+        }
+        response
+    }))
+    .await;
+    let route = format!(
+        "[[routes]]\npath_prefix = \"/\"\nupstream = \"http://{upstream}\"\n\
+         [routes.redact]\nbody_json = [\"$.api_key\"]\n"
+    );
+    let proxy = serve(&proxy_config(storage.path(), "record", &route)).await;
+    let request = Request::post(format!("http://{}/", proxy.listen_addr))
+        .body(request_body.into())
+        .unwrap();
+    let response = client().request(request).await.unwrap();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(body, response_body, "the client must get the original body");
+    proxy.shutdown().await;
+    Connection::open(storage.path().join("default/recordings.db"))
+        .unwrap()
+        .query_row(
+            "SELECT request_body, response_body FROM recordings",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .ok()
+}
+
+const CUT_OFF_JSON: &str = r#"{"api_key":"sk-live-0123456789","ok"#;
+
+#[tokio::test]
+async fn json_that_redaction_cannot_parse_is_not_recorded() {
+    let json = Some("application/json; charset=utf-8");
+    let problem = Some("application/problem+json");
+    for (request, response_type, response) in [
+        ("{}", json, CUT_OFF_JSON),
+        ("{}", None, CUT_OFF_JSON),
+        (
+            "{}",
+            Some("text/plain"),
+            "\u{feff}\n [\"sk-live-0123456789\"",
+        ),
+        ("{}", problem, "\"sk-live-0123456789"),
+        (
+            "{}",
+            Some("application/x-ndjson"),
+            "{\"api_key\":\"a\"}\n{\"api_key\":\"b\"}\n",
+        ),
+        (CUT_OFF_JSON, json, "{}"),
+    ] {
+        let stored = record_with_body_json_rule(request, response_type, response).await;
+        assert!(
+            stored.is_none(),
+            "stored a JSON body that redaction could not read: {request:?} -> {response:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn bodies_that_are_not_json_are_still_recorded_with_body_json_rules() {
+    for (request, response_type, response) in [
+        ("", Some("text/html"), "<h1>Bad Gateway</h1>"),
+        (
+            "name=value",
+            Some("text/event-stream"),
+            "data: {\"token\":1}\n\n",
+        ),
+        ("", Some("application/json"), ""),
+        ("plain", None, "plain"),
+    ] {
+        let stored = record_with_body_json_rule(request, response_type, response).await;
+        assert_eq!(stored, Some((request.into(), response.into())));
+    }
+}

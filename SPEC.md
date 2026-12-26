@@ -127,7 +127,7 @@ Recordings are organized into **named sessions** (inspired by VCR cassettes):
 
 First-class support for streamed responses (SSE, chunked transfer encoding):
 
-- **Recording**: Forward frames as they arrive unless an `on_response` hook needs the full body. Hold back the end of the response until the recording is saved, so a client can replay any response it has fully received. Store the response once with byte boundaries and elapsed time per chunk. Drop capture on overflow and continue forwarding.
+- **Recording**: Forward frames as they arrive unless an `on_response` hook needs the full body. Hold back the end of the response until the recording is saved, so a client can replay any response it has fully received. If the client disconnects first, wait for the next upstream frame: record the response if it ends there, or cancel it if more data arrives. Store the response once with byte boundaries and elapsed time per chunk. Drop capture on overflow and continue forwarding.
 - **Replay with preserved timing**: Replay chunks with the original inter-chunk delays to faithfully simulate upstream behavior.
 - **Replay fast mode**: Optionally replay all chunks immediately (configurable per route, useful for CI).
 

@@ -416,7 +416,7 @@ GET    /metrics
 
 **I get a `502` in replay mode.** The response body names the route, session and match key. Check three things: the active session is the one you recorded into (`replayproxy session list`), the request is in it (`replayproxy recording list`), and the match rules leave out values that change on every run.
 
-**The response arrives but is not recorded.** Look for a warning in the proxy log. Bodies over `max_body_bytes`, compressed bodies on routes with `body_json` rules, and responses that could not be saved still reach the client.
+**The response arrives but is not recorded.** Look for a warning in the proxy log. Bodies over `max_body_bytes`, compressed bodies on routes with `body_json` rules, and responses that could not be saved still reach the client. If the client disconnects midway, the upstream request is cancelled at its next chunk and nothing is recorded. Closing the connection at the last event is fine, unless the stream is compressed and its final bytes come later. In that case, send `Accept-Encoding: identity`.
 
 **`mode` or `session switch` cannot connect.** Set `proxy.admin_port`, or pass `--admin-addr`.
 

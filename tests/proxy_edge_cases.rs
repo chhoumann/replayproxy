@@ -633,19 +633,9 @@ async fn failed_save_still_delivers_the_complete_response() {
     proxy.shutdown().await;
 }
 
-/// Reads the first chunk and disconnects. The upstream has already ended the response only if
-/// `ended`, in which case the save is blocked while the client leaves.
-async fn recordings_after_client_disconnect(ended: bool) -> Vec<Vec<u8>> {
-    let storage = tempfile::tempdir().unwrap();
-    let (gate, gate_rx) = tokio::sync::mpsc::channel(1);
-    let first = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n";
-    let (upstream, server) = spawn_raw_upstream(vec![first, "0\r\n\r\n"], gate_rx).await;
-    let route = format!("[[routes]]\npath_prefix = \"/\"\nupstream = \"http://{upstream}\"\n");
-    let proxy = serve(&proxy_config(storage.path(), "record", &route)).await;
-    let writer = Connection::open(storage.path().join("default/recordings.db")).unwrap();
-    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
-
-    let mut socket = TcpStream::connect(proxy.listen_addr).await.unwrap();
+/// Reads up to the first chunk, `hello`, on a raw connection to the proxy.
+async fn read_first_chunk(proxy: SocketAddr) -> TcpStream {
+    let mut socket = TcpStream::connect(proxy).await.unwrap();
     socket
         .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
         .await
@@ -654,34 +644,115 @@ async fn recordings_after_client_disconnect(ended: bool) -> Vec<Vec<u8>> {
     while !contains(&received, b"hello") {
         assert_ne!(socket.read_buf(&mut received).await.unwrap(), 0);
     }
-    if ended {
-        gate.send(()).await.unwrap();
-        let end = timeout(Duration::from_millis(300), async {
-            while !contains(&received, b"0\r\n\r\n") {
-                assert_ne!(socket.read_buf(&mut received).await.unwrap(), 0);
-            }
-        });
-        assert!(end.await.is_err(), "the response ended before the save");
-    }
+    socket
+}
+
+const FIRST_CHUNK: &str = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n";
+
+#[tokio::test]
+async fn client_disconnect_during_a_save_keeps_the_recording() {
+    let storage = tempfile::tempdir().unwrap();
+    let (gate, gate_rx) = tokio::sync::mpsc::channel(1);
+    let (upstream, _server) = spawn_raw_upstream(vec![FIRST_CHUNK, "0\r\n\r\n"], gate_rx).await;
+    let route = format!("[[routes]]\npath_prefix = \"/\"\nupstream = \"http://{upstream}\"\n");
+    let proxy = serve(&proxy_config(storage.path(), "record", &route)).await;
+    let writer = Connection::open(storage.path().join("default/recordings.db")).unwrap();
+    writer.execute_batch("BEGIN IMMEDIATE").unwrap();
+
+    let mut socket = read_first_chunk(proxy.listen_addr).await;
+    gate.send(()).await.unwrap();
+    let end = timeout(Duration::from_millis(300), socket.read_u8()).await;
+    assert!(end.is_err(), "the response ended before the save");
     drop(socket);
-    if !ended {
-        drop(gate);
-        timeout(Duration::from_secs(5), server)
-            .await
-            .expect("proxy kept reading the upstream after the client left")
-            .unwrap();
-    }
     writer.execute_batch("COMMIT").unwrap();
     proxy.shutdown().await;
-    stored_response_bodies(storage.path())
+    assert_eq!(stored_response_bodies(storage.path()), [b"hello"]);
+}
+
+/// A response whose client left after the first chunk. The proxy has dropped the connection.
+struct Abandoned {
+    storage: tempfile::TempDir,
+    proxy: replayproxy::proxy::ProxyHandle,
+    /// Each message sends the next part of the response.
+    gate: tokio::sync::mpsc::Sender<()>,
+    /// Finishes once the proxy closes the upstream connection.
+    upstream: tokio::task::JoinHandle<()>,
+}
+
+async fn abandon_response(rest: &[&'static str]) -> Abandoned {
+    let storage = tempfile::tempdir().unwrap();
+    let (gate, gate_rx) = tokio::sync::mpsc::channel(1);
+    let parts = [&[FIRST_CHUNK], rest].concat();
+    let (addr, upstream) = spawn_raw_upstream(parts, gate_rx).await;
+    let route = format!("[[routes]]\npath_prefix = \"/\"\nupstream = \"http://{addr}\"\n");
+    let config = proxy_config(storage.path(), "record", &route)
+        .replace("[proxy]\n", "[proxy]\nadmin_port = 0\n");
+    let proxy = serve(&config).await;
+    drop(read_first_chunk(proxy.listen_addr).await);
+
+    let status: Uri = format!("http://{}/_admin/status", proxy.admin_listen_addr.unwrap())
+        .parse()
+        .unwrap();
+    let client = client();
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let response = client.get(status.clone()).await.unwrap();
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let status: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            if status["stats"]["active_connections"] == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the proxy did not notice that the client left");
+    Abandoned {
+        storage,
+        proxy,
+        gate,
+        upstream,
+    }
+}
+
+/// Some SDKs close the connection at the last event, before the upstream ends the stream.
+#[tokio::test]
+async fn client_leaving_at_the_last_event_keeps_the_recording() {
+    let response = abandon_response(&["0\r\n\r\n"]).await;
+    response.gate.send(()).await.unwrap();
+    let recorded = timeout(Duration::from_secs(5), async {
+        while stored_response_bodies(response.storage.path()).is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    });
+    assert!(
+        recorded.await.is_ok(),
+        "a complete response was not recorded because the client left at its last event"
+    );
+    assert_eq!(stored_response_bodies(response.storage.path()), [b"hello"]);
+    response.proxy.shutdown().await;
 }
 
 #[tokio::test]
-async fn client_disconnect_keeps_only_complete_recordings() {
-    let (complete, partial) = tokio::join!(
-        recordings_after_client_disconnect(true),
-        recordings_after_client_disconnect(false),
-    );
-    assert_eq!(complete, [b"hello"]);
-    assert!(partial.is_empty(), "a partial response was recorded");
+async fn client_leaving_midway_cancels_the_upstream_and_records_nothing() {
+    let response = abandon_response(&["5\r\nworld\r\n", "0\r\n\r\n"]).await;
+    response.gate.send(()).await.unwrap();
+    drop(response.gate);
+    timeout(Duration::from_secs(5), response.upstream)
+        .await
+        .expect("the proxy kept reading a response its client had cancelled")
+        .unwrap();
+    response.proxy.shutdown().await;
+    let stored = stored_response_bodies(response.storage.path());
+    assert!(stored.is_empty(), "a partial response was recorded");
+}
+
+#[tokio::test]
+async fn shutdown_does_not_wait_for_a_silent_upstream_after_the_client_left() {
+    let response = abandon_response(&["0\r\n\r\n"]).await;
+    timeout(Duration::from_secs(5), response.proxy.shutdown())
+        .await
+        .expect("shutdown waited for an upstream that may never end");
+    let stored = stored_response_bodies(response.storage.path());
+    assert!(stored.is_empty(), "an unfinished response was recorded");
 }

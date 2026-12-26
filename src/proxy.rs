@@ -1,6 +1,6 @@
 mod recording;
 
-use recording::{Capture, RecordingDraft, RecordingTeeBody};
+use recording::{Capture, RecordingDraft, RecordingTasks, RecordingTeeBody};
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, VecDeque},
@@ -21,7 +21,6 @@ use std::{
     task::{Context, Poll},
     time::{Duration, Instant},
 };
-use tokio_util::task::TaskTracker;
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use http_body_util::{BodyExt as _, Full, combinators::BoxBody};
@@ -287,8 +286,7 @@ pub async fn serve(config: &Config) -> anyhow::Result<ProxyHandle> {
         // A relay holds its receiver through the final SQLite write, even on peer close.
         state.websocket_shutdown.send_replace(true);
         state.websocket_shutdown.closed().await;
-        state.commits.close();
-        state.commits.wait().await;
+        state.recording_tasks.shutdown().await;
     });
 
     let (admin_shutdown_tx, admin_join) = if let Some(admin_listener) = admin_listener {
@@ -2126,7 +2124,7 @@ fn absolute_watch_path(path: &std::path::Path) -> PathBuf {
 
 #[derive(Debug)]
 struct ProxyState {
-    commits: TaskTracker,
+    recording_tasks: Arc<RecordingTasks>,
     websocket_shutdown: watch::Sender<bool>,
     runtime_config: SharedRuntime,
     client: HttpClient,
@@ -2156,7 +2154,7 @@ impl ProxyState {
         record_rate_limiters: Arc<RecordRateLimiterRegistry>,
     ) -> Self {
         Self {
-            commits: TaskTracker::new(),
+            recording_tasks: Arc::default(),
             websocket_shutdown: watch::Sender::new(false),
             runtime_config,
             client,
@@ -3733,7 +3731,13 @@ async fn handle_proxy_request(
     if !has_on_response_transform {
         let body = match capture {
             Some(capture) => {
-                RecordingTeeBody::wrap(body, capture(&parts), max_body_bytes, &state.commits).await
+                RecordingTeeBody::wrap(
+                    body,
+                    capture(&parts),
+                    max_body_bytes,
+                    &state.recording_tasks,
+                )
+                .await
             }
             None => boxed_incoming(body),
         };
@@ -3854,7 +3858,7 @@ async fn handle_proxy_request(
         capture.draft.recording.response_body = body_bytes.to_vec();
         capture.draft.recording.response_trailers = header_map_to_vec(&trailers);
         capture.draft.chunks = response_chunks;
-        let _ = capture.finish(&state.commits).await;
+        let _ = capture.finish(&state.recording_tasks).await;
     }
 
     respond!(

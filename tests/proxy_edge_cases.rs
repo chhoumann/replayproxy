@@ -679,10 +679,10 @@ struct Abandoned {
     upstream: tokio::task::JoinHandle<()>,
 }
 
-async fn abandon_response(rest: &[&'static str]) -> Abandoned {
+async fn abandon_response(first: &'static str, rest: &[&'static str]) -> Abandoned {
     let storage = tempfile::tempdir().unwrap();
     let (gate, gate_rx) = tokio::sync::mpsc::channel(1);
-    let parts = [&[FIRST_CHUNK], rest].concat();
+    let parts = [&[first], rest].concat();
     let (addr, upstream) = spawn_raw_upstream(parts, gate_rx).await;
     let route = format!("[[routes]]\npath_prefix = \"/\"\nupstream = \"http://{addr}\"\n");
     let config = proxy_config(storage.path(), "record", &route)
@@ -715,18 +715,64 @@ async fn abandon_response(rest: &[&'static str]) -> Abandoned {
     }
 }
 
-/// Some SDKs close the connection at the last event, before the upstream ends the stream.
-#[tokio::test]
-async fn client_leaving_at_the_last_event_keeps_the_recording() {
-    let response = abandon_response(&["0\r\n\r\n"]).await;
-    response.gate.send(()).await.unwrap();
-    let recorded = timeout(Duration::from_secs(5), async {
+async fn recorded_within(response: &Abandoned, limit: Duration) -> bool {
+    timeout(limit, async {
         while stored_response_bodies(response.storage.path()).is_empty() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-    });
+    })
+    .await
+    .is_ok()
+}
+
+/// Without Content-Length or chunks, a body ends when the connection closes. A crash looks the same.
+#[tokio::test]
+async fn closed_connection_after_the_client_left_is_not_a_complete_response() {
+    let first = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nhello";
+    let response = abandon_response(first, &[]).await;
+    response.upstream.abort();
     assert!(
-        recorded.await.is_ok(),
+        !recorded_within(&response, Duration::from_millis(500)).await,
+        "a response cut off by a closed connection was recorded as complete"
+    );
+    response.proxy.shutdown().await;
+}
+
+#[tokio::test]
+async fn silent_upstream_is_cancelled_after_the_client_left() {
+    let response = abandon_response(FIRST_CHUNK, &[]).await;
+    timeout(Duration::from_secs(5), response.upstream)
+        .await
+        .expect("a silent upstream was left running after its client had cancelled")
+        .unwrap();
+    response.proxy.shutdown().await;
+    let stored = stored_response_bodies(response.storage.path());
+    assert!(stored.is_empty(), "an unfinished response was recorded");
+}
+
+/// The encoder's last bytes follow the last event, so they do not mean that the client left midway.
+#[tokio::test]
+async fn compressed_response_keeps_the_bytes_after_the_last_event() {
+    let first = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n";
+    let response = abandon_response(first, &["6\r\nfooter\r\n", "0\r\n\r\n"]).await;
+    response.gate.send(()).await.unwrap();
+    response.gate.send(()).await.unwrap();
+    assert!(
+        recorded_within(&response, Duration::from_secs(5)).await,
+        "a compressed response was not recorded because the client left at its last event"
+    );
+    let stored = stored_response_bodies(response.storage.path());
+    assert_eq!(stored, [b"hellofooter"]);
+    response.proxy.shutdown().await;
+}
+
+/// Some SDKs close the connection at the last event, before the upstream ends the stream.
+#[tokio::test]
+async fn client_leaving_at_the_last_event_keeps_the_recording() {
+    let response = abandon_response(FIRST_CHUNK, &["0\r\n\r\n"]).await;
+    response.gate.send(()).await.unwrap();
+    assert!(
+        recorded_within(&response, Duration::from_secs(5)).await,
         "a complete response was not recorded because the client left at its last event"
     );
     assert_eq!(stored_response_bodies(response.storage.path()), [b"hello"]);
@@ -735,7 +781,7 @@ async fn client_leaving_at_the_last_event_keeps_the_recording() {
 
 #[tokio::test]
 async fn client_leaving_midway_cancels_the_upstream_and_records_nothing() {
-    let response = abandon_response(&["5\r\nworld\r\n", "0\r\n\r\n"]).await;
+    let response = abandon_response(FIRST_CHUNK, &["5\r\nworld\r\n", "0\r\n\r\n"]).await;
     response.gate.send(()).await.unwrap();
     drop(response.gate);
     timeout(Duration::from_secs(5), response.upstream)
@@ -749,7 +795,7 @@ async fn client_leaving_midway_cancels_the_upstream_and_records_nothing() {
 
 #[tokio::test]
 async fn shutdown_does_not_wait_for_a_silent_upstream_after_the_client_left() {
-    let response = abandon_response(&["0\r\n\r\n"]).await;
+    let response = abandon_response(FIRST_CHUNK, &["0\r\n\r\n"]).await;
     timeout(Duration::from_secs(5), response.proxy.shutdown())
         .await
         .expect("shutdown waited for an upstream that may never end");

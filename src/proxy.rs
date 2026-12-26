@@ -1,6 +1,6 @@
 mod recording;
 
-use recording::{Capture, RecordingDraft, RecordingTasks, RecordingTeeBody};
+use recording::{Capture, RecordingDraft, RecordingTeeBody, has_end_marker};
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, VecDeque},
@@ -21,6 +21,7 @@ use std::{
     task::{Context, Poll},
     time::{Duration, Instant},
 };
+use tokio_util::task::TaskTracker;
 
 use futures_util::{SinkExt as _, StreamExt as _};
 use http_body_util::{BodyExt as _, Full, combinators::BoxBody};
@@ -286,7 +287,8 @@ pub async fn serve(config: &Config) -> anyhow::Result<ProxyHandle> {
         // A relay holds its receiver through the final SQLite write, even on peer close.
         state.websocket_shutdown.send_replace(true);
         state.websocket_shutdown.closed().await;
-        state.recording_tasks.shutdown().await;
+        state.commits.close();
+        state.commits.wait().await;
     });
 
     let (admin_shutdown_tx, admin_join) = if let Some(admin_listener) = admin_listener {
@@ -2124,7 +2126,7 @@ fn absolute_watch_path(path: &std::path::Path) -> PathBuf {
 
 #[derive(Debug)]
 struct ProxyState {
-    recording_tasks: Arc<RecordingTasks>,
+    commits: TaskTracker,
     websocket_shutdown: watch::Sender<bool>,
     runtime_config: SharedRuntime,
     client: HttpClient,
@@ -2154,7 +2156,7 @@ impl ProxyState {
         record_rate_limiters: Arc<RecordRateLimiterRegistry>,
     ) -> Self {
         Self {
-            recording_tasks: Arc::default(),
+            commits: TaskTracker::new(),
             websocket_shutdown: watch::Sender::new(false),
             runtime_config,
             client,
@@ -3710,6 +3712,7 @@ async fn handle_proxy_request(
     let upstream_latency = upstream_started_at.elapsed();
 
     let (mut parts, body) = upstream_res.into_parts();
+    let has_end_marker = has_end_marker(parts.version, &parts.headers);
     strip_hop_by_hop_headers(&mut parts.headers);
     let has_on_response_transform = route.transform.on_response.is_some();
 
@@ -3735,7 +3738,8 @@ async fn handle_proxy_request(
                     body,
                     capture(&parts),
                     max_body_bytes,
-                    &state.recording_tasks,
+                    &state.commits,
+                    has_end_marker,
                 )
                 .await
             }
@@ -3858,7 +3862,7 @@ async fn handle_proxy_request(
         capture.draft.recording.response_body = body_bytes.to_vec();
         capture.draft.recording.response_trailers = header_map_to_vec(&trailers);
         capture.draft.chunks = response_chunks;
-        let _ = capture.finish(&state.recording_tasks).await;
+        let _ = capture.finish(&state.commits).await;
     }
 
     respond!(

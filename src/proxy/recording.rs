@@ -3,14 +3,18 @@ use std::{
     error::Error as StdError,
     future::{Future as _, poll_fn},
     pin::Pin,
-    sync::{Arc, Mutex, PoisonError},
+    sync::Arc,
     task::{Context, Poll},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use http_body_util::BodyExt as _;
-use hyper::body::{Body, Bytes, Frame, Incoming, SizeHint};
-use tokio::task::{AbortHandle, JoinHandle};
+use hyper::{
+    HeaderMap, Version,
+    body::{Body, Bytes, Frame, Incoming, SizeHint},
+    header,
+};
+use tokio::task::JoinHandle;
 use tokio_util::task::TaskTracker;
 
 use super::{
@@ -95,8 +99,8 @@ pub(super) struct Capture {
 impl Capture {
     /// Saves on a separate task, so a client that disconnects cannot cancel it. Await the handle
     /// before letting the client see the end of the response.
-    pub fn finish(self, tasks: &RecordingTasks) -> JoinHandle<()> {
-        tasks.saves.spawn(async move {
+    pub fn finish(self, tracker: &TaskTracker) -> JoinHandle<()> {
+        tracker.spawn(async move {
             if self.commit().await.is_err() {
                 // Script failures may include unredacted input.
                 tracing::warn!("failed to finalize or persist recording");
@@ -111,65 +115,29 @@ impl Capture {
     }
 }
 
-/// Each abandoned response holds an upstream socket. macOS lets a process open 256 files by
-/// default, so using at most a quarter of them leaves room for live connections.
-const MAX_ABANDONED_RESPONSES: usize = 64;
+/// How long to wait for the end of a response after its client has left. This covers only the end
+/// marker that follows the last event, not new content, which a paid API could charge for. OpenAI's
+/// Python client allows 100 ms for the same marker. The rest leaves time to resend one lost packet,
+/// which takes Linux at least 200 ms plus a round trip.
+const END_OF_STREAM_WAIT: Duration = Duration::from_millis(500);
 
-/// Recording work that outlives the client connection it came from.
-#[derive(Debug, Default)]
-pub(super) struct RecordingTasks {
-    saves: TaskTracker,
-    /// Responses whose client left before the upstream ended them, oldest first.
-    abandoned: Mutex<VecDeque<AbortHandle>>,
-}
-
-impl RecordingTasks {
-    /// Waits for started saves. Abandoned responses have no known end, so they are dropped.
-    pub async fn shutdown(&self) {
-        for response in self.lock_abandoned().drain(..) {
-            response.abort();
+/// Whether the upstream marks the end of the body. Otherwise the body ends when the connection
+/// closes, which looks the same when the upstream crashes. Check before removing hop-by-hop headers.
+pub(super) fn has_end_marker(version: Version, headers: &HeaderMap) -> bool {
+    if version >= Version::HTTP_2 {
+        return true;
+    }
+    match headers
+        .get_all(header::TRANSFER_ENCODING)
+        .iter()
+        .next_back()
+    {
+        Some(coding) => {
+            let coding = coding.as_bytes().trim_ascii_end().to_ascii_lowercase();
+            version == Version::HTTP_11 && coding.ends_with(b"chunked")
         }
-        self.saves.close();
-        self.saves.wait().await;
+        None => headers.contains_key(header::CONTENT_LENGTH),
     }
-
-    fn lock_abandoned(&self) -> std::sync::MutexGuard<'_, VecDeque<AbortHandle>> {
-        self.abandoned
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn track_abandoned(&self, response: AbortHandle) {
-        let mut abandoned = self.lock_abandoned();
-        abandoned.retain(|response| !response.is_finished());
-        if abandoned.len() == MAX_ABANDONED_RESPONSES
-            && let Some(oldest) = abandoned.pop_front()
-        {
-            // The oldest is the least likely to be about to end.
-            tracing::warn!("not recording: too many responses were left unfinished by clients");
-            oldest.abort();
-        }
-        abandoned.push_back(response);
-    }
-}
-
-/// Clients may close the connection at the last event, before the upstream ends the stream. If the
-/// end comes next, the client was sent the whole response and it is recorded. If more data comes,
-/// the client left midway: dropping `body` cancels the upstream request and nothing is recorded.
-async fn finish_abandoned(mut body: Incoming, mut capture: Capture, tasks: Arc<RecordingTasks>) {
-    while let Some(frame) = body.frame().await {
-        match frame.map(Frame::into_trailers) {
-            Ok(Ok(trailers)) => {
-                capture.draft.recording.response_trailers = header_map_to_vec(&trailers);
-            }
-            Ok(Err(frame)) if frame.data_ref().is_some_and(Bytes::is_empty) => {}
-            _ => {
-                tracing::warn!("not recording: the client left before the end of the response");
-                return;
-            }
-        }
-    }
-    capture.finish(&tasks);
 }
 
 type FrameResult = Result<Frame<Bytes>, hyper::Error>;
@@ -177,7 +145,7 @@ type FrameResult = Result<Frame<Bytes>, hyper::Error>;
 /// Forwards frames as they arrive, but holds back whatever tells the client that the response is
 /// complete until the recording is saved. A client can then replay a response it has received.
 pub(super) struct RecordingTeeBody {
-    /// Taken only on drop, when an abandoned response outlives the client.
+    /// Always present, except while dropping a body that outlives its client.
     body: Option<Incoming>,
     capture: Option<Capture>,
     saving: Option<JoinHandle<()>>,
@@ -185,7 +153,9 @@ pub(super) struct RecordingTeeBody {
     held: VecDeque<Option<FrameResult>>,
     started_at: Instant,
     limit: usize,
-    tasks: Arc<RecordingTasks>,
+    tracker: TaskTracker,
+    /// Whether to wait for the end of the response if the client leaves first.
+    may_outlive_client: bool,
 }
 
 impl RecordingTeeBody {
@@ -193,7 +163,8 @@ impl RecordingTeeBody {
         body: Incoming,
         capture: Capture,
         limit: usize,
-        tasks: &Arc<RecordingTasks>,
+        tracker: &TaskTracker,
+        has_end_marker: bool,
     ) -> ProxyBody {
         let recording = &capture.draft.recording;
         let complete_after_headers =
@@ -206,7 +177,8 @@ impl RecordingTeeBody {
             held: VecDeque::new(),
             started_at: Instant::now(),
             limit,
-            tasks: Arc::clone(tasks),
+            tracker: tracker.clone(),
+            may_outlive_client: has_end_marker,
         };
         if complete_after_headers
             && let Some(frame) = poll_fn(|cx| Pin::new(&mut tee).poll_frame(cx)).await
@@ -231,6 +203,25 @@ impl RecordingTeeBody {
 
     fn upstream_ended(&self) -> bool {
         self.body.as_ref().is_none_or(Body::is_end_stream)
+    }
+
+    /// Some clients close the connection at the last event, before the upstream ends the stream. If
+    /// the end comes next, the response is complete and `poll_frame` saves it. If more data comes,
+    /// the client left midway, and dropping `self` cancels the upstream request. In a compressed
+    /// body that data can be the encoder's last bytes, so there only the time limit applies.
+    async fn finish_without_client(mut self) {
+        let compressed = self
+            .capture
+            .as_ref()
+            .is_some_and(|capture| is_content_encoded(&capture.draft.recording.response_headers));
+        let end = async {
+            while let Some(Ok(frame)) = self.frame().await {
+                if !compressed && frame.data_ref().is_some_and(|data| !data.is_empty()) {
+                    break;
+                }
+            }
+        };
+        let _ = tokio::time::timeout(END_OF_STREAM_WAIT, end).await;
     }
 
     fn observe(&mut self, frame: &Frame<Bytes>) {
@@ -296,7 +287,7 @@ impl Body for RecordingTeeBody {
                 self.saving = self
                     .capture
                     .take()
-                    .map(|capture| capture.finish(&self.tasks));
+                    .map(|capture| capture.finish(&self.tracker));
             } else if self.capture.is_some() && self.upstream_bytes_left() != Some(0) {
                 return Poll::Ready(self.held.pop_front().flatten());
             }
@@ -320,16 +311,27 @@ impl Body for RecordingTeeBody {
 
 impl Drop for RecordingTeeBody {
     fn drop(&mut self) {
-        let (Some(body), Some(capture)) = (self.body.take(), self.capture.take()) else {
+        let Some(capture) = self.capture.take() else {
             return;
         };
         // A client that was sent no data cannot have seen the last event.
-        if capture.draft.recording.response_body.is_empty() {
-            return;
-        }
-        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            let response = runtime.spawn(finish_abandoned(body, capture, Arc::clone(&self.tasks)));
-            self.tasks.track_abandoned(response.abort_handle());
+        if self.may_outlive_client
+            && !capture.draft.recording.response_body.is_empty()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let rest = Self {
+                body: self.body.take(),
+                capture: Some(capture),
+                saving: None,
+                held: VecDeque::new(),
+                started_at: self.started_at,
+                limit: self.limit,
+                tracker: self.tracker.clone(),
+                may_outlive_client: false,
+            };
+            runtime.spawn(rest.finish_without_client());
+        } else {
+            tracing::warn!("not recording: the client left before the end of the response");
         }
     }
 }
@@ -409,7 +411,8 @@ mod tests {
             },
         };
         let body = response.into_body();
-        let mut tee = RecordingTeeBody::wrap(body, capture, usize::MAX, &Arc::default()).await;
+        let mut tee =
+            RecordingTeeBody::wrap(body, capture, usize::MAX, &TaskTracker::new(), true).await;
 
         upstream.send("first").await.unwrap();
         let frame = tee.frame().await.unwrap().unwrap();
@@ -427,29 +430,5 @@ mod tests {
         let saved = storage.list_recordings(0, None).await.unwrap();
         assert_eq!(saved.len(), 1, "the response completed but was not saved");
         assert!(tee.collect().await.unwrap().to_bytes().is_empty());
-    }
-
-    #[tokio::test]
-    async fn abandoned_responses_are_bounded_and_the_oldest_goes_first() {
-        let tasks = RecordingTasks::default();
-        let finished = tokio::spawn(async {});
-        tasks.track_abandoned(finished.abort_handle());
-        finished.await.unwrap();
-
-        let mut waiting: Vec<_> = (0..=MAX_ABANDONED_RESPONSES)
-            .map(|_| {
-                let response = tokio::spawn(std::future::pending::<()>());
-                tasks.track_abandoned(response.abort_handle());
-                response
-            })
-            .collect();
-        assert_eq!(tasks.lock_abandoned().len(), MAX_ABANDONED_RESPONSES);
-        assert!(waiting.remove(0).await.unwrap_err().is_cancelled());
-        assert!(waiting.iter().all(|response| !response.is_finished()));
-
-        tasks.shutdown().await;
-        for response in waiting {
-            assert!(response.await.unwrap_err().is_cancelled());
-        }
     }
 }

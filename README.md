@@ -116,7 +116,8 @@ body_json = ["$.customer.email"]
 - `[routes.redact]` adds rules for one route.
 - Rules cover requests and responses. A redacted response field stays redacted when replayed.
 - Matching uses the original values, so a route can match on a header that it redacts.
-- With `body_json` rules, compressed bodies are not recorded, because redaction cannot read them. replayproxy asks the API for uncompressed responses to avoid this.
+- With `body_json` rules, a body that redaction cannot read is not recorded, and a warning is logged. That includes compressed bodies, invalid or cut-off JSON, and newline-delimited JSON. replayproxy asks the API for uncompressed responses to avoid this.
+- `body_json` rules cover JSON bodies only. Other bodies, such as HTML pages, forms and event streams, are saved as they are, and so are WebSocket messages.
 - The config from `replayproxy init` starts with rules for the `Authorization`, `X-Api-Key` and `Cookie` headers. The Quickstart config has none.
 - The replacement text is `[REDACTED]` unless you set `placeholder`.
 
@@ -416,7 +417,7 @@ GET    /metrics
 
 **I get a `502` in replay mode.** The response body names the route, session and match key. Check three things: the active session is the one you recorded into (`replayproxy session list`), the request is in it (`replayproxy recording list`), and the match rules leave out values that change on every run.
 
-**The response arrives but is not recorded.** Look for a warning in the proxy log. Bodies over `max_body_bytes`, compressed bodies on routes with `body_json` rules, and responses that could not be saved still reach the client.
+**The response arrives but is not recorded.** Look for a warning in the proxy log. Bodies over `max_body_bytes`, compressed bodies on routes with `body_json` rules, and responses that could not be saved still reach the client. If the client disconnects midway, the upstream request is cancelled within half a second and nothing is recorded. Closing the connection at the last event of a stream is fine if the API ends the stream within that time. That does not work for responses without `Content-Length` or chunked encoding, because a closed connection can also mean that the API crashed.
 
 **`mode` or `session switch` cannot connect.** Set `proxy.admin_port`, or pass `--admin-addr`.
 

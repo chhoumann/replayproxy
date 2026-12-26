@@ -127,7 +127,7 @@ Recordings are organized into **named sessions** (inspired by VCR cassettes):
 
 First-class support for streamed responses (SSE, chunked transfer encoding):
 
-- **Recording**: Forward frames as they arrive unless an `on_response` hook needs the full body. Hold back the end of the response until the recording is saved, so a client can replay any response it has fully received. Store the response once with byte boundaries and elapsed time per chunk. Drop capture on overflow and continue forwarding.
+- **Recording**: Forward frames as they arrive unless an `on_response` hook needs the full body. Hold back the end of the response until the recording is saved, so a client can replay any response it has fully received. If the client disconnects first, wait up to 500 ms for the upstream to mark the end of the response, and record it only then. Cancel the request at once if more data arrives, unless the body is compressed. Never treat a closed connection as the end after the client has left. Store the response once with byte boundaries and elapsed time per chunk. Drop capture on overflow and continue forwarding.
 - **Replay with preserved timing**: Replay chunks with the original inter-chunk delays to faithfully simulate upstream behavior.
 - **Replay fast mode**: Optionally replay all chunks immediately (configurable per route, useful for CI).
 
@@ -174,7 +174,7 @@ Configurable sanitization of sensitive data **before** storing to the database:
 
 - **Headers**: Strip or replace specific request/response headers (e.g., `Authorization`, `X-Api-Key`).
 - **Query parameters**: Redact configured query-string keys (case-insensitive key matching) before URI persistence and full-URL logging.
-- **JSON body fields**: Redact specific fields using JSONPath expressions (e.g., `$.api_key`).
+- **JSON body fields**: Redact specific fields using JSONPath expressions (e.g., `$.api_key`). Do not record a body that is meant to be JSON, by its content type or its first character, but cannot be parsed. Record other non-JSON bodies unchanged.
 - Redacted values are replaced with a configurable placeholder (default: `"[REDACTED]"`).
 - Redaction rules are defined per route in the TOML config.
 

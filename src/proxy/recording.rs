@@ -5,11 +5,15 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use http_body_util::BodyExt as _;
-use hyper::body::{Body, Bytes, Frame, Incoming, SizeHint};
+use hyper::{
+    HeaderMap, Version,
+    body::{Body, Bytes, Frame, Incoming, SizeHint},
+    header,
+};
 use tokio::task::JoinHandle;
 use tokio_util::task::TaskTracker;
 
@@ -51,7 +55,7 @@ impl RecordingDraft {
             );
             anyhow::bail!("content-encoded body with body_json redaction");
         }
-        Ok(finalized.redact(route.redact.as_ref()))
+        finalized.redact(route.redact.as_ref())
     }
 }
 
@@ -64,8 +68,10 @@ fn is_content_encoded(headers: &[(String, Vec<u8>)]) -> bool {
 }
 
 impl FinalRecording {
-    pub(super) fn redact(mut self, redact: Option<&RedactConfig>) -> Self {
-        let Some(config) = redact else { return self };
+    pub(super) fn redact(mut self, redact: Option<&RedactConfig>) -> anyhow::Result<Self> {
+        let Some(config) = redact else {
+            return Ok(self);
+        };
         let recording = &mut self.recording;
         recording.request_uri = redact_recording_request_uri(&recording.request_uri, redact);
         recording.request_headers =
@@ -75,14 +81,22 @@ impl FinalRecording {
         recording.response_trailers =
             redact_recording_headers(std::mem::take(&mut recording.response_trailers), redact);
         if !config.body_json.is_empty() {
-            recording.request_body = redact_recording_body_json(&recording.request_body, redact);
-            let body = redact_recording_body_json(&recording.response_body, redact);
+            recording.request_body = redact_recording_body_json(
+                &recording.request_headers,
+                &recording.request_body,
+                redact,
+            )?;
+            let body = redact_recording_body_json(
+                &recording.response_headers,
+                &recording.response_body,
+                redact,
+            )?;
             if recording.response_body != body {
                 recording.response_body = body;
                 self.chunks.clear();
             }
         }
-        self
+        Ok(self)
     }
 }
 
@@ -111,12 +125,38 @@ impl Capture {
     }
 }
 
+/// How long to wait for the end of a response after its client has left. This covers only the end
+/// marker that follows the last event, not new content, which a paid API could charge for. OpenAI's
+/// Python client allows 100 ms for the same marker. The rest leaves time to resend one lost packet,
+/// which takes Linux at least 200 ms plus a round trip.
+const END_OF_STREAM_WAIT: Duration = Duration::from_millis(500);
+
+/// Whether the upstream marks the end of the body. Otherwise the body ends when the connection
+/// closes, which looks the same when the upstream crashes. Check before removing hop-by-hop headers.
+pub(super) fn has_end_marker(version: Version, headers: &HeaderMap) -> bool {
+    if version >= Version::HTTP_2 {
+        return true;
+    }
+    match headers
+        .get_all(header::TRANSFER_ENCODING)
+        .iter()
+        .next_back()
+    {
+        Some(coding) => {
+            let coding = coding.as_bytes().trim_ascii_end().to_ascii_lowercase();
+            version == Version::HTTP_11 && coding.ends_with(b"chunked")
+        }
+        None => headers.contains_key(header::CONTENT_LENGTH),
+    }
+}
+
 type FrameResult = Result<Frame<Bytes>, hyper::Error>;
 
 /// Forwards frames as they arrive, but holds back whatever tells the client that the response is
 /// complete until the recording is saved. A client can then replay a response it has received.
 pub(super) struct RecordingTeeBody {
-    body: Incoming,
+    /// Always present, except while dropping a body that outlives its client.
+    body: Option<Incoming>,
     capture: Option<Capture>,
     saving: Option<JoinHandle<()>>,
     /// Results already read from `body`, including the final `None`.
@@ -124,6 +164,8 @@ pub(super) struct RecordingTeeBody {
     started_at: Instant,
     limit: usize,
     tracker: TaskTracker,
+    /// Whether to wait for the end of the response if the client leaves first.
+    may_outlive_client: bool,
 }
 
 impl RecordingTeeBody {
@@ -132,19 +174,21 @@ impl RecordingTeeBody {
         capture: Capture,
         limit: usize,
         tracker: &TaskTracker,
+        has_end_marker: bool,
     ) -> ProxyBody {
         let recording = &capture.draft.recording;
         let complete_after_headers =
             is_bodiless(&recording.request_method, recording.response_status)
                 || body.size_hint().exact() == Some(0);
         let mut tee = Self {
-            body,
+            body: Some(body),
             capture: Some(capture),
             saving: None,
             held: VecDeque::new(),
             started_at: Instant::now(),
             limit,
             tracker: tracker.clone(),
+            may_outlive_client: has_end_marker,
         };
         if complete_after_headers
             && let Some(frame) = poll_fn(|cx| Pin::new(&mut tee).poll_frame(cx)).await
@@ -153,6 +197,41 @@ impl RecordingTeeBody {
         }
         tee.map_err(|err| Box::new(err) as Box<dyn StdError + Send + Sync>)
             .boxed()
+    }
+
+    fn poll_upstream(&mut self, cx: &mut Context<'_>) -> Poll<Option<FrameResult>> {
+        match &mut self.body {
+            Some(body) => Pin::new(body).poll_frame(cx),
+            None => Poll::Ready(None),
+        }
+    }
+
+    /// Known only if the upstream sent Content-Length.
+    fn upstream_bytes_left(&self) -> Option<u64> {
+        self.body.as_ref().and_then(|body| body.size_hint().exact())
+    }
+
+    fn upstream_ended(&self) -> bool {
+        self.body.as_ref().is_none_or(Body::is_end_stream)
+    }
+
+    /// Some clients close the connection at the last event, before the upstream ends the stream. If
+    /// the end comes next, the response is complete and `poll_frame` saves it. If more data comes,
+    /// the client left midway, and dropping `self` cancels the upstream request. In a compressed
+    /// body that data can be the encoder's last bytes, so there only the time limit applies.
+    async fn finish_without_client(mut self) {
+        let compressed = self
+            .capture
+            .as_ref()
+            .is_some_and(|capture| is_content_encoded(&capture.draft.recording.response_headers));
+        let end = async {
+            while let Some(Ok(frame)) = self.frame().await {
+                if !compressed && frame.data_ref().is_some_and(|data| !data.is_empty()) {
+                    break;
+                }
+            }
+        };
+        let _ = tokio::time::timeout(END_OF_STREAM_WAIT, end).await;
     }
 
     fn observe(&mut self, frame: &Frame<Bytes>) {
@@ -196,16 +275,16 @@ impl Body for RecordingTeeBody {
             if self.capture.is_none() {
                 return match self.held.pop_front() {
                     Some(frame) => Poll::Ready(frame),
-                    None => Pin::new(&mut self.body).poll_frame(cx),
+                    None => self.poll_upstream(cx),
                 };
             }
 
-            let frame = std::task::ready!(Pin::new(&mut self.body).poll_frame(cx));
+            let frame = std::task::ready!(self.poll_upstream(cx));
             let ended = match &frame {
                 Some(Ok(frame)) => {
                     self.observe(frame);
                     // Hyper may stop polling after the last fixed-length frame or trailers.
-                    frame.is_trailers() || self.body.is_end_stream()
+                    frame.is_trailers() || self.upstream_ended()
                 }
                 Some(Err(_)) => {
                     self.capture = None;
@@ -219,7 +298,7 @@ impl Body for RecordingTeeBody {
                     .capture
                     .take()
                     .map(|capture| capture.finish(&self.tracker));
-            } else if self.capture.is_some() && self.body.size_hint().exact() != Some(0) {
+            } else if self.capture.is_some() && self.upstream_bytes_left() != Some(0) {
                 return Poll::Ready(self.held.pop_front().flatten());
             }
             // Otherwise either nothing is left to save, or every Content-Length byte has arrived
@@ -229,14 +308,40 @@ impl Body for RecordingTeeBody {
     }
 
     fn is_end_stream(&self) -> bool {
-        self.saving.is_none() && self.held.is_empty() && self.body.is_end_stream()
+        self.saving.is_none() && self.held.is_empty() && self.upstream_ended()
     }
 
     fn size_hint(&self) -> SizeHint {
-        if self.held.is_empty() {
-            self.body.size_hint()
+        match &self.body {
+            Some(body) if self.held.is_empty() => body.size_hint(),
+            _ => SizeHint::default(),
+        }
+    }
+}
+
+impl Drop for RecordingTeeBody {
+    fn drop(&mut self) {
+        let Some(capture) = self.capture.take() else {
+            return;
+        };
+        // A client that was sent no data cannot have seen the last event.
+        if self.may_outlive_client
+            && !capture.draft.recording.response_body.is_empty()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let rest = Self {
+                body: self.body.take(),
+                capture: Some(capture),
+                saving: None,
+                held: VecDeque::new(),
+                started_at: self.started_at,
+                limit: self.limit,
+                tracker: self.tracker.clone(),
+                may_outlive_client: false,
+            };
+            runtime.spawn(rest.finish_without_client());
         } else {
-            SizeHint::default()
+            tracing::warn!("not recording: the client left before the end of the response");
         }
     }
 }
@@ -316,7 +421,8 @@ mod tests {
             },
         };
         let body = response.into_body();
-        let mut tee = RecordingTeeBody::wrap(body, capture, usize::MAX, &TaskTracker::new()).await;
+        let mut tee =
+            RecordingTeeBody::wrap(body, capture, usize::MAX, &TaskTracker::new(), true).await;
 
         upstream.send("first").await.unwrap();
         let frame = tee.frame().await.unwrap().unwrap();

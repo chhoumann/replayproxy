@@ -1,6 +1,6 @@
 mod recording;
 
-use recording::{Capture, RecordingDraft, RecordingTeeBody};
+use recording::{Capture, RecordingDraft, RecordingTeeBody, has_end_marker};
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, VecDeque},
@@ -3134,15 +3134,16 @@ async fn handle_proxy_request(
                         response_body: Vec::new(),
                         created_at_unix_ms,
                     };
-                    let finalized = FinalRecording::new(recording, Vec::new(), None)
-                        .redact(route.redact.as_ref());
-                    match pending_websocket_recording
-                        .storage
-                        .insert_final(finalized)
-                        .await
+                    let storage = pending_websocket_recording.storage;
+                    let saved = match FinalRecording::new(recording, Vec::new(), None)
+                        .redact(route.redact.as_ref())
                     {
+                        Ok(finalized) => storage.insert_final(finalized).await,
+                        Err(err) => Err(err),
+                    };
+                    match saved {
                         Ok(recording_id) => Some(WebSocketRecordingTarget {
-                            storage: pending_websocket_recording.storage,
+                            storage,
                             recording_id,
                             recording_mode: pending_websocket_recording.recording_mode,
                         }),
@@ -3712,6 +3713,7 @@ async fn handle_proxy_request(
     let upstream_latency = upstream_started_at.elapsed();
 
     let (mut parts, body) = upstream_res.into_parts();
+    let has_end_marker = has_end_marker(parts.version, &parts.headers);
     strip_hop_by_hop_headers(&mut parts.headers);
     let has_on_response_transform = route.transform.on_response.is_some();
 
@@ -3733,7 +3735,14 @@ async fn handle_proxy_request(
     if !has_on_response_transform {
         let body = match capture {
             Some(capture) => {
-                RecordingTeeBody::wrap(body, capture(&parts), max_body_bytes, &state.commits).await
+                RecordingTeeBody::wrap(
+                    body,
+                    capture(&parts),
+                    max_body_bytes,
+                    &state.commits,
+                    has_end_marker,
+                )
+                .await
             }
             None => boxed_incoming(body),
         };
@@ -6654,24 +6663,45 @@ fn redact_recording_headers(
         .collect()
 }
 
-fn redact_recording_body_json(body: &[u8], redact: Option<&RedactConfig>) -> Vec<u8> {
+/// Whether a body is meant to be JSON, even if it does not parse. Servers often omit the content
+/// type or get it wrong, so a body that starts like a JSON object or array counts as well.
+fn is_meant_as_json(headers: &[(String, Vec<u8>)], body: &[u8]) -> bool {
+    let body = body.strip_prefix(b"\xef\xbb\xbf").unwrap_or(body);
+    let Some(first) = body.trim_ascii_start().first() else {
+        return false;
+    };
+    matches!(first, b'{' | b'[')
+        || headers.iter().any(|(name, value)| {
+            let media_type = value.split(|byte| *byte == b';').next().unwrap_or_default();
+            let media_type = media_type.trim_ascii().to_ascii_lowercase();
+            name.eq_ignore_ascii_case("content-type")
+                && (media_type.ends_with(b"/json") || media_type.ends_with(b"+json"))
+        })
+}
+
+/// Fails if the body is meant to be JSON but cannot be parsed, because the rules cannot be applied.
+/// Other bodies, such as HTML or event streams, are returned unchanged.
+fn redact_recording_body_json(
+    headers: &[(String, Vec<u8>)],
+    body: &[u8],
+    redact: Option<&RedactConfig>,
+) -> anyhow::Result<Vec<u8>> {
     let Some(redact) = redact else {
-        return body.to_vec();
+        return Ok(body.to_vec());
     };
 
     if redact.body_json.is_empty() {
-        return body.to_vec();
+        return Ok(body.to_vec());
     }
 
     let mut json: Value = match serde_json::from_slice(body) {
         Ok(value) => value,
-        Err(_) => {
-            tracing::debug!(
-                body_len = body.len(),
-                "recording body is not valid JSON; skipping body redaction"
-            );
-            return body.to_vec();
+        Err(_) if is_meant_as_json(headers, body) => {
+            // The parser's error can quote the body.
+            tracing::warn!("not recording: body_json redaction cannot parse a JSON body");
+            anyhow::bail!("unparseable JSON body with body_json redaction");
         }
+        Err(_) => return Ok(body.to_vec()),
     };
 
     let mut pointers = Vec::new();
@@ -6694,7 +6724,7 @@ fn redact_recording_body_json(body: &[u8], redact: Option<&RedactConfig>) -> Vec
     }
 
     if pointers.is_empty() {
-        return body.to_vec();
+        return Ok(body.to_vec());
     }
 
     pointers.sort_unstable();
@@ -6707,13 +6737,7 @@ fn redact_recording_body_json(body: &[u8], redact: Option<&RedactConfig>) -> Vec
         }
     }
 
-    match serde_json::to_vec(&json) {
-        Ok(body) => body,
-        Err(_) => {
-            tracing::debug!("failed to serialize redacted recording body; returning original body");
-            body.to_vec()
-        }
-    }
+    Ok(serde_json::to_vec(&json)?)
 }
 
 fn redaction_placeholder(redact: &RedactConfig) -> &str {
@@ -7793,7 +7817,7 @@ ca_key = "{}"
         assert_eq!(authorization, Some(b"<MASKED>".as_slice()));
 
         let body = br#"{"secret":"super-secret","safe":"ok"}"#;
-        let redacted_body = redact_recording_body_json(body, Some(&redact));
+        let redacted_body = redact_recording_body_json(&[], body, Some(&redact)).unwrap();
         let parsed: Value = serde_json::from_slice(&redacted_body).unwrap();
         assert_eq!(
             parsed.pointer("/secret").and_then(Value::as_str),
@@ -7834,7 +7858,7 @@ ca_key = "{}"
         };
         let body = br#"{"auth":{"token":"super-secret","keep":"ok"},"messages":[{"content":"first"},{"content":"second"}]}"#;
 
-        let redacted = redact_recording_body_json(body, Some(&redact));
+        let redacted = redact_recording_body_json(&[], body, Some(&redact)).unwrap();
         let parsed: Value = serde_json::from_slice(&redacted).unwrap();
 
         assert_eq!(
@@ -7869,7 +7893,7 @@ ca_key = "{}"
         };
         let body = b"plain-text-body";
 
-        let redacted = redact_recording_body_json(body, Some(&redact));
+        let redacted = redact_recording_body_json(&[], body, Some(&redact)).unwrap();
 
         assert_eq!(redacted, body);
     }
@@ -7886,11 +7910,11 @@ ca_key = "{}"
         let body = format!(r#"{{"secret":"{secret}""#);
 
         let output = capture_debug_logs(|| {
-            let _ = redact_recording_body_json(body.as_bytes(), Some(&redact));
+            let _ = redact_recording_body_json(&[], body.as_bytes(), Some(&redact));
         });
 
         assert!(
-            output.contains("recording body is not valid JSON; skipping body redaction"),
+            output.contains("not recording: body_json redaction cannot parse a JSON body"),
             "log output: {output}"
         );
         assert!(
@@ -7912,7 +7936,7 @@ ca_key = "{}"
         let body = format!(r#"{{"secret":"{secret}"}}"#);
 
         let output = capture_debug_logs(|| {
-            let _ = redact_recording_body_json(body.as_bytes(), Some(&redact));
+            let _ = redact_recording_body_json(&[], body.as_bytes(), Some(&redact));
         });
 
         assert!(

@@ -728,14 +728,16 @@ async fn recorded_within(response: &Abandoned, limit: Duration) -> bool {
 /// Without Content-Length or chunks, a body ends when the connection closes. A crash looks the same.
 #[tokio::test]
 async fn closed_connection_after_the_client_left_is_not_a_complete_response() {
-    let first = "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nhello";
-    let response = abandon_response(first, &[]).await;
-    response.upstream.abort();
-    assert!(
-        !recorded_within(&response, Duration::from_millis(500)).await,
-        "a response cut off by a closed connection was recorded as complete"
-    );
-    response.proxy.shutdown().await;
+    for header in ["Connection: close", "Transfer-Encoding: notchunked"] {
+        let first = format!("HTTP/1.1 200 OK\r\n{header}\r\n\r\nhello");
+        let response = abandon_response(first.leak(), &[]).await;
+        response.upstream.abort();
+        assert!(
+            !recorded_within(&response, Duration::from_millis(500)).await,
+            "a response cut off by a closed connection was recorded as complete: {header}"
+        );
+        response.proxy.shutdown().await;
+    }
 }
 
 #[tokio::test]
@@ -809,6 +811,15 @@ async fn record_with_body_json_rule(
     response_type: Option<&'static str>,
     response_body: &'static str,
 ) -> Option<(Vec<u8>, Vec<u8>)> {
+    record_with_redact_rules("", request_body, response_type, response_body).await
+}
+
+async fn record_with_redact_rules(
+    extra_rules: &str,
+    request_body: &'static str,
+    response_type: Option<&'static str>,
+    response_body: &'static str,
+) -> Option<(Vec<u8>, Vec<u8>)> {
     let storage = tempfile::tempdir().unwrap();
     let (upstream, _) = spawn_upstream(Arc::new(move |_| {
         let mut response = Response::new(response_body.into());
@@ -823,7 +834,7 @@ async fn record_with_body_json_rule(
     .await;
     let route = format!(
         "[[routes]]\npath_prefix = \"/\"\nupstream = \"http://{upstream}\"\n\
-         [routes.redact]\nbody_json = [\"$.api_key\"]\n"
+         [routes.redact]\nbody_json = [\"$.api_key\", \"$.user.api_key\"]\n{extra_rules}\n"
     );
     let proxy = serve(&proxy_config(storage.path(), "record", &route)).await;
     let request = Request::post(format!("http://{}/", proxy.listen_addr))
@@ -849,6 +860,7 @@ const CUT_OFF_JSON: &str = r#"{"api_key":"sk-live-0123456789","ok"#;
 async fn json_that_redaction_cannot_parse_is_not_recorded() {
     let json = Some("application/json; charset=utf-8");
     let problem = Some("application/problem+json");
+    let mut stored_cases = Vec::new();
     for (request, response_type, response) in [
         ("{}", json, CUT_OFF_JSON),
         ("{}", None, CUT_OFF_JSON),
@@ -864,13 +876,58 @@ async fn json_that_redaction_cannot_parse_is_not_recorded() {
             "{\"api_key\":\"a\"}\n{\"api_key\":\"b\"}\n",
         ),
         (CUT_OFF_JSON, json, "{}"),
+        (
+            "{}",
+            Some("application/json, text/plain"),
+            ")]}'\n{\"api_key\":\"sk-live-0123456789\"}",
+        ),
+        (
+            "{}",
+            Some("application/json-seq"),
+            "\u{1e}{\"api_key\":\"sk-live-0123456789\"}\n",
+        ),
     ] {
         let stored = record_with_body_json_rule(request, response_type, response).await;
-        assert!(
-            stored.is_none(),
-            "stored a JSON body that redaction could not read: {request:?} -> {response:?}"
-        );
+        if stored.is_some() {
+            stored_cases.push((request, response_type, response));
+        }
     }
+    assert!(
+        stored_cases.is_empty(),
+        "stored a JSON body that redaction could not read: {stored_cases:#?}"
+    );
+}
+
+#[tokio::test]
+async fn redacting_the_content_type_does_not_hide_a_json_body() {
+    let stored = record_with_redact_rules(
+        "headers = [\"content-type\"]",
+        "{}",
+        Some("application/json"),
+        ")]}'\n{\"api_key\":\"sk-live-0123456789\"}",
+    )
+    .await;
+    assert!(
+        stored.is_none(),
+        "stored a JSON body that redaction could not read, because its type was redacted first"
+    );
+}
+
+/// JSON parsers keep the last duplicate, so a rule never sees the others.
+#[tokio::test]
+async fn duplicate_json_keys_do_not_hide_values_from_redaction() {
+    let duplicate = r#"{"user":{"api_key":"sk-live-0123456789"},"user":{"id":1}}"#;
+    let stored = record_with_body_json_rule(duplicate, None, duplicate).await;
+    let parsed = br#"{"user":{"id":1}}"#.to_vec();
+    assert_eq!(
+        stored,
+        Some((parsed.clone(), parsed)),
+        "stored a value that a duplicate key had hidden from redaction"
+    );
+
+    let unique = r#"{ "b": ["x:\"y\\", {"c:": 1.50}],  "a": {"b": ":"} }"#;
+    let stored = record_with_body_json_rule(unique, None, unique).await;
+    assert_eq!(stored, Some((unique.into(), unique.into())));
 }
 
 #[tokio::test]

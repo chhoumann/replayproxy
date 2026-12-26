@@ -1,6 +1,6 @@
 mod recording;
 
-use recording::{Capture, RecordingDraft, RecordingTeeBody};
+use recording::{Capture, RecordingDraft, RecordingTeeBody, has_end_marker};
 use std::{
     cmp::Reverse,
     collections::{BTreeMap, VecDeque},
@@ -3712,6 +3712,7 @@ async fn handle_proxy_request(
     let upstream_latency = upstream_started_at.elapsed();
 
     let (mut parts, body) = upstream_res.into_parts();
+    let has_end_marker = has_end_marker(parts.version, &parts.headers);
     strip_hop_by_hop_headers(&mut parts.headers);
     let has_on_response_transform = route.transform.on_response.is_some();
 
@@ -3733,7 +3734,14 @@ async fn handle_proxy_request(
     if !has_on_response_transform {
         let body = match capture {
             Some(capture) => {
-                RecordingTeeBody::wrap(body, capture(&parts), max_body_bytes, &state.commits).await
+                RecordingTeeBody::wrap(
+                    body,
+                    capture(&parts),
+                    max_body_bytes,
+                    &state.commits,
+                    has_end_marker,
+                )
+                .await
             }
             None => boxed_incoming(body),
         };

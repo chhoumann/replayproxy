@@ -1,7 +1,7 @@
 use std::{
     collections::VecDeque,
     error::Error as StdError,
-    future::{Future as _, poll_fn},
+    future::{Future, poll_fn},
     pin::Pin,
     sync::{Arc, OnceLock},
     task::{Context, Poll},
@@ -121,10 +121,12 @@ impl RecordingTasks {
     /// A client may already have the last event of a response that the upstream is about to end, so
     /// responses get the same time for that as when a client leaves. After it, their saves no longer
     /// wait for locks of other processes. Saves that started before the stop signal always finish.
-    pub async fn shutdown(&self) {
+    /// `connections` ends once clients have their responses.
+    pub async fn shutdown(&self, connections: impl Future<Output = ()>) {
         let _ = self.stop_at.set(Instant::now() + END_OF_STREAM_WAIT);
         self.responses.close();
-        let _ = tokio::time::timeout(END_OF_STREAM_WAIT, self.responses.wait()).await;
+        let responses = async { tokio::join!(connections, self.responses.wait()) };
+        let _ = tokio::time::timeout(END_OF_STREAM_WAIT, responses).await;
         self.saves.close();
         self.saves.wait().await;
     }

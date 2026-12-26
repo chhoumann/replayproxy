@@ -6673,10 +6673,36 @@ fn is_meant_as_json(headers: &[(String, Vec<u8>)], body: &[u8]) -> bool {
     matches!(first, b'{' | b'[')
         || headers.iter().any(|(name, value)| {
             let media_type = value.split(|byte| *byte == b';').next().unwrap_or_default();
-            let media_type = media_type.trim_ascii().to_ascii_lowercase();
             name.eq_ignore_ascii_case("content-type")
-                && (media_type.ends_with(b"/json") || media_type.ends_with(b"+json"))
+                && media_type
+                    .windows(4)
+                    .any(|part| part.eq_ignore_ascii_case(b"json"))
         })
+}
+
+fn count_members(json: &Value) -> usize {
+    match json {
+        Value::Object(members) => {
+            members.len() + members.values().map(count_members).sum::<usize>()
+        }
+        Value::Array(items) => items.iter().map(count_members).sum(),
+        _ => 0,
+    }
+}
+
+/// In valid JSON, every `:` outside a string belongs to one object member.
+fn count_member_separators(json: &[u8]) -> usize {
+    let (mut count, mut in_string, mut escaped) = (0, false, false);
+    for byte in json {
+        match byte {
+            _ if escaped => escaped = false,
+            b'\\' => escaped = true,
+            b'"' => in_string = !in_string,
+            b':' if !in_string => count += 1,
+            _ => {}
+        }
+    }
+    count
 }
 
 /// Fails if the body is meant to be JSON but cannot be parsed, because the rules cannot be applied.
@@ -6698,8 +6724,7 @@ fn redact_recording_body_json(
         Ok(value) => value,
         Err(_) if is_meant_as_json(headers, body) => {
             // The parser's error can quote the body.
-            tracing::warn!("not recording: body_json redaction cannot parse a JSON body");
-            anyhow::bail!("unparseable JSON body with body_json redaction");
+            anyhow::bail!("body_json redaction cannot parse a JSON body");
         }
         Err(_) => return Ok(body.to_vec()),
     };
@@ -6723,7 +6748,9 @@ fn redact_recording_body_json(
         );
     }
 
-    if pointers.is_empty() {
+    // The parser keeps only the last of duplicate keys. The rules never saw the others, so store
+    // what was parsed.
+    if pointers.is_empty() && count_members(&json) == count_member_separators(body) {
         return Ok(body.to_vec());
     }
 
@@ -7909,14 +7936,14 @@ ca_key = "{}"
         let secret = "sk-live-super-secret";
         let body = format!(r#"{{"secret":"{secret}""#);
 
+        let mut error = String::new();
         let output = capture_debug_logs(|| {
-            let _ = redact_recording_body_json(&[], body.as_bytes(), Some(&redact));
+            error = redact_recording_body_json(&[], body.as_bytes(), Some(&redact))
+                .unwrap_err()
+                .to_string();
         });
 
-        assert!(
-            output.contains("not recording: body_json redaction cannot parse a JSON body"),
-            "log output: {output}"
-        );
+        assert_eq!(error, "body_json redaction cannot parse a JSON body");
         assert!(
             !output.contains(secret),
             "log output leaked sensitive body value: {output}"

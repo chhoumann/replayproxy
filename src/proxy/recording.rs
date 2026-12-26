@@ -55,7 +55,9 @@ impl RecordingDraft {
             );
             anyhow::bail!("content-encoded body with body_json redaction");
         }
-        finalized.redact(route.redact.as_ref())
+        finalized
+            .redact(route.redact.as_ref())
+            .inspect_err(|err| tracing::warn!(route = %route.route_ref, "not recording: {err}"))
     }
 }
 
@@ -73,13 +75,7 @@ impl FinalRecording {
             return Ok(self);
         };
         let recording = &mut self.recording;
-        recording.request_uri = redact_recording_request_uri(&recording.request_uri, redact);
-        recording.request_headers =
-            redact_recording_headers(std::mem::take(&mut recording.request_headers), redact);
-        recording.response_headers =
-            redact_recording_headers(std::mem::take(&mut recording.response_headers), redact);
-        recording.response_trailers =
-            redact_recording_headers(std::mem::take(&mut recording.response_trailers), redact);
+        // The headers say whether a body is JSON, so redact them last.
         if !config.body_json.is_empty() {
             recording.request_body = redact_recording_body_json(
                 &recording.request_headers,
@@ -96,6 +92,13 @@ impl FinalRecording {
                 self.chunks.clear();
             }
         }
+        recording.request_uri = redact_recording_request_uri(&recording.request_uri, redact);
+        recording.request_headers =
+            redact_recording_headers(std::mem::take(&mut recording.request_headers), redact);
+        recording.response_headers =
+            redact_recording_headers(std::mem::take(&mut recording.response_headers), redact);
+        recording.response_trailers =
+            redact_recording_headers(std::mem::take(&mut recording.response_trailers), redact);
         Ok(self)
     }
 }
@@ -143,8 +146,9 @@ pub(super) fn has_end_marker(version: Version, headers: &HeaderMap) -> bool {
         .next_back()
     {
         Some(coding) => {
-            let coding = coding.as_bytes().trim_ascii_end().to_ascii_lowercase();
-            version == Version::HTTP_11 && coding.ends_with(b"chunked")
+            let last = coding.as_bytes().rsplit(|byte| *byte == b',').next();
+            version == Version::HTTP_11
+                && last.is_some_and(|last| last.trim_ascii().eq_ignore_ascii_case(b"chunked"))
         }
         None => headers.contains_key(header::CONTENT_LENGTH),
     }

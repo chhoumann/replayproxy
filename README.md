@@ -260,7 +260,7 @@ max_age_days = 30
 retention_prune_interval_ms = 3600000
 ```
 
-Limits apply on every write and import. To prune idle sessions, set `retention_prune_interval_ms` while running `serve` or run `replayproxy session prune --all`. SQLite writers wait for competing locks to clear.
+Limits apply on every write and import. To prune idle sessions, set `retention_prune_interval_ms` while running `serve` or run `replayproxy session prune --all`. SQLite writers wait for competing locks to clear. A recorded response ends only once it is saved, so a process that holds a write lock on the session database also delays the end of responses.
 
 Bodies have no size cap by default. Set `proxy.max_body_bytes` to bound request buffering and response capture, especially when handling untrusted traffic. The `serve --max-body-bytes` flag overrides the config across reloads. Zero disables the cap. By default, oversized requests return 413. Larger responses still reach the client in full and are not saved, unless the route has an `on_response` hook.
 
@@ -416,7 +416,7 @@ GET    /metrics
 
 **I get a `502` in replay mode.** The response body names the route, session and match key. Check three things: the active session is the one you recorded into (`replayproxy session list`), the request is in it (`replayproxy recording list`), and the match rules leave out values that change on every run.
 
-**The response arrives but is not recorded.** Some HTTP/2 APIs that send a `Content-Length` header are proxied correctly but not saved when your client uses HTTP/1.1. This is a known limitation, so check `replayproxy recording list` after recording from a new API. Bodies over `max_body_bytes` are also skipped.
+**The response arrives but is not recorded.** Look for a warning in the proxy log. Bodies over `max_body_bytes`, compressed bodies on routes with `body_json` rules, and responses that could not be saved still reach the client.
 
 **`mode` or `session switch` cannot connect.** Set `proxy.admin_port`, or pass `--admin-addr`.
 

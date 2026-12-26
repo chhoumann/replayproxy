@@ -1,5 +1,7 @@
 use std::{
+    collections::VecDeque,
     error::Error as StdError,
+    future::{Future as _, poll_fn},
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
@@ -7,12 +9,13 @@ use std::{
 };
 
 use http_body_util::BodyExt as _;
-use hyper::body::{Body, Bytes, Frame, Incoming};
+use hyper::body::{Body, Bytes, Frame, Incoming, SizeHint};
+use tokio::task::JoinHandle;
 use tokio_util::task::TaskTracker;
 
 use super::{
     FinalRecording, ProxyBody, ProxyRoute, Recording, RedactConfig, ResponseChunk, Storage,
-    boxed_incoming, header_map_to_vec, redact_recording_body_json, redact_recording_headers,
+    header_map_to_vec, is_bodiless, redact_recording_body_json, redact_recording_headers,
     redact_recording_request_uri,
 };
 
@@ -90,13 +93,15 @@ pub(super) struct Capture {
 }
 
 impl Capture {
-    pub fn finish(self, tracker: &TaskTracker) {
+    /// Saves on a separate task, so a client that disconnects cannot cancel it. Await the handle
+    /// before letting the client see the end of the response.
+    pub fn finish(self, tracker: &TaskTracker) -> JoinHandle<()> {
         tracker.spawn(async move {
             if self.commit().await.is_err() {
                 // Script failures may include unredacted input.
                 tracing::warn!("failed to finalize or persist recording");
             }
-        });
+        })
     }
 
     async fn commit(self) -> anyhow::Result<()> {
@@ -106,34 +111,48 @@ impl Capture {
     }
 }
 
+type FrameResult = Result<Frame<Bytes>, hyper::Error>;
+
+/// Forwards frames as they arrive, but holds back whatever tells the client that the response is
+/// complete until the recording is saved. A client can then replay a response it has received.
 pub(super) struct RecordingTeeBody {
     body: Incoming,
     capture: Option<Capture>,
+    saving: Option<JoinHandle<()>>,
+    /// Results already read from `body`, including the final `None`.
+    held: VecDeque<Option<FrameResult>>,
     started_at: Instant,
     limit: usize,
     tracker: TaskTracker,
 }
 
 impl RecordingTeeBody {
-    pub fn wrap(
+    pub async fn wrap(
         body: Incoming,
         capture: Capture,
         limit: usize,
         tracker: &TaskTracker,
     ) -> ProxyBody {
-        if body.is_end_stream() {
-            capture.finish(tracker);
-            return boxed_incoming(body);
-        }
-        Self {
+        let recording = &capture.draft.recording;
+        let complete_after_headers =
+            is_bodiless(&recording.request_method, recording.response_status)
+                || body.size_hint().exact() == Some(0);
+        let mut tee = Self {
             body,
             capture: Some(capture),
+            saving: None,
+            held: VecDeque::new(),
             started_at: Instant::now(),
             limit,
             tracker: tracker.clone(),
+        };
+        if complete_after_headers
+            && let Some(frame) = poll_fn(|cx| Pin::new(&mut tee).poll_frame(cx)).await
+        {
+            tee.held.push_front(Some(frame));
         }
-        .map_err(|err| Box::new(err) as Box<dyn StdError + Send + Sync>)
-        .boxed()
+        tee.map_err(|err| Box::new(err) as Box<dyn StdError + Send + Sync>)
+            .boxed()
     }
 
     fn observe(&mut self, frame: &Frame<Bytes>) {
@@ -167,34 +186,153 @@ impl Body for RecordingTeeBody {
     type Data = Bytes;
     type Error = hyper::Error;
 
-    fn poll_frame(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-    ) -> Poll<Option<Result<Frame<Bytes>, hyper::Error>>> {
-        let frame = std::task::ready!(Pin::new(&mut self.body).poll_frame(cx));
-        let done = match &frame {
-            Some(Ok(frame)) => {
-                self.observe(frame);
-                // Hyper may stop polling after the last fixed-length frame or trailers.
-                frame.is_trailers() || self.body.is_end_stream()
+    fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<FrameResult>> {
+        loop {
+            if let Some(saving) = self.saving.as_mut() {
+                // Delivery does not depend on the outcome. The task logs its own failures.
+                let _ = std::task::ready!(Pin::new(saving).poll(cx));
+                self.saving = None;
             }
-            Some(Err(_)) => {
-                self.capture = None;
-                false
+            if self.capture.is_none() {
+                return match self.held.pop_front() {
+                    Some(frame) => Poll::Ready(frame),
+                    None => Pin::new(&mut self.body).poll_frame(cx),
+                };
             }
-            None => true,
-        };
-        if done && let Some(capture) = self.capture.take() {
-            capture.finish(&self.tracker);
+
+            let frame = std::task::ready!(Pin::new(&mut self.body).poll_frame(cx));
+            let ended = match &frame {
+                Some(Ok(frame)) => {
+                    self.observe(frame);
+                    // Hyper may stop polling after the last fixed-length frame or trailers.
+                    frame.is_trailers() || self.body.is_end_stream()
+                }
+                Some(Err(_)) => {
+                    self.capture = None;
+                    false
+                }
+                None => true,
+            };
+            self.held.push_back(frame);
+            if ended {
+                self.saving = self
+                    .capture
+                    .take()
+                    .map(|capture| capture.finish(&self.tracker));
+            } else if self.capture.is_some() && self.body.size_hint().exact() != Some(0) {
+                return Poll::Ready(self.held.pop_front().flatten());
+            }
+            // Otherwise either nothing is left to save, or every Content-Length byte has arrived
+            // but the upstream has not ended the stream. The client may already count these bytes
+            // as the full response, so keep them until the end is known.
         }
-        Poll::Ready(frame)
     }
 
     fn is_end_stream(&self) -> bool {
-        self.body.is_end_stream()
+        self.saving.is_none() && self.held.is_empty() && self.body.is_end_stream()
     }
 
-    fn size_hint(&self) -> hyper::body::SizeHint {
-        self.body.size_hint()
+    fn size_hint(&self) -> SizeHint {
+        if self.held.is_empty() {
+            self.body.size_hint()
+        } else {
+            SizeHint::default()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hyper::{Request, Response, header, service::service_fn};
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use tokio::sync::mpsc;
+
+    use super::*;
+    use crate::config::RouteMode;
+
+    struct ChannelBody(mpsc::Receiver<&'static str>);
+
+    impl Body for ChannelBody {
+        type Data = Bytes;
+        type Error = std::convert::Infallible;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Bytes>, Self::Error>>> {
+            self.0
+                .poll_recv(cx)
+                .map(|data| data.map(|data| Ok(Frame::data(Bytes::from_static(data.as_bytes())))))
+        }
+    }
+
+    /// An HTTP/2 upstream can deliver every Content-Length byte and end the stream later. An
+    /// HTTP/1.1 client stops reading at the last byte, so that byte must wait for the save.
+    #[tokio::test]
+    async fn final_content_length_bytes_wait_for_the_http2_stream_end() {
+        let (upstream, chunks) = mpsc::channel(2);
+        let chunks = std::sync::Mutex::new(Some(chunks));
+        let (client_io, server_io) = tokio::io::duplex(1024);
+        tokio::spawn(
+            hyper::server::conn::http2::Builder::new(TokioExecutor::new()).serve_connection(
+                TokioIo::new(server_io),
+                service_fn(move |_: Request<Incoming>| {
+                    let body = ChannelBody(chunks.lock().unwrap().take().unwrap());
+                    async {
+                        Response::builder()
+                            .header(header::CONTENT_LENGTH, 10)
+                            .body(body)
+                    }
+                }),
+            ),
+        );
+        let (mut sender, connection) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(client_io))
+                .await
+                .unwrap();
+        tokio::spawn(connection);
+        let request = Request::new(http_body_util::Empty::<Bytes>::new());
+        let response = sender.send_request(request).await.unwrap();
+
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(dir.path().join("recordings.db")).unwrap();
+        let capture = Capture {
+            storage: storage.clone(),
+            route: Arc::new(super::super::unmatched_fallback_route(RouteMode::Record)),
+            draft: RecordingDraft {
+                recording: Recording {
+                    match_key: "key".to_owned(),
+                    request_method: "GET".to_owned(),
+                    request_uri: "/".to_owned(),
+                    request_headers: Vec::new(),
+                    request_body: Vec::new(),
+                    response_status: 200,
+                    response_headers: Vec::new(),
+                    response_trailers: Vec::new(),
+                    response_body: Vec::new(),
+                    created_at_unix_ms: 0,
+                },
+                chunks: Vec::new(),
+            },
+        };
+        let body = response.into_body();
+        let mut tee = RecordingTeeBody::wrap(body, capture, usize::MAX, &TaskTracker::new()).await;
+
+        upstream.send("first").await.unwrap();
+        let frame = tee.frame().await.unwrap().unwrap();
+        assert_eq!(frame.into_data().unwrap(), "first");
+
+        upstream.send("final").await.unwrap();
+        let wait = std::time::Duration::from_millis(200);
+        assert!(
+            tokio::time::timeout(wait, tee.frame()).await.is_err(),
+            "the last Content-Length bytes were delivered before the recording was saved"
+        );
+        drop(upstream);
+        let frame = tee.frame().await.unwrap().unwrap();
+        assert_eq!(frame.into_data().unwrap(), "final");
+        let saved = storage.list_recordings(0, None).await.unwrap();
+        assert_eq!(saved.len(), 1, "the response completed but was not saved");
+        assert!(tee.collect().await.unwrap().to_bytes().is_empty());
     }
 }

@@ -125,12 +125,18 @@ jobs:
           tag="${GITHUB_REF_NAME}"
           title="replayproxy ${tag}"
           notes_file="release-notes.md"
+          # Prereleases never become the "Latest" release.
+          prerelease=false
+          if [[ "${tag}" == *-* ]]; then
+            prerelease=true
+          fi
 
           if gh release view "${tag}" >/dev/null 2>&1; then
-            gh release edit "${tag}" --title "${title}" --notes-file "${notes_file}"
+            gh release edit "${tag}" --title "${title}" --notes-file "${notes_file}" --prerelease="${prerelease}"
             gh release upload "${tag}" dist/SHA256SUMS dist/replayproxy-*.tar.gz --clobber
           else
             gh release create "${tag}" dist/SHA256SUMS dist/replayproxy-*.tar.gz \
               --title "${title}" \
-              --notes-file "${notes_file}"
+              --notes-file "${notes_file}" \
+              --prerelease="${prerelease}"
           fi

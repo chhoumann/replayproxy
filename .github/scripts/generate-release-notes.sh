@@ -13,6 +13,7 @@ Builds release notes with:
 
 Manual override:
 If .github/release-notes/<tag>.md exists, it is used directly.
+Release candidates use the notes of their stable tag.
 EOF
 }
 
@@ -58,7 +59,7 @@ fi
 
 mkdir -p "$(dirname "${output_path}")"
 
-override_file=".github/release-notes/${tag}.md"
+override_file=".github/release-notes/${tag%-rc.*}.md"
 if [[ -f "${override_file}" ]]; then
   cp "${override_file}" "${output_path}"
   exit 0

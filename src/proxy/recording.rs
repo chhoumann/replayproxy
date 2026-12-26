@@ -55,7 +55,7 @@ impl RecordingDraft {
             );
             anyhow::bail!("content-encoded body with body_json redaction");
         }
-        Ok(finalized.redact(route.redact.as_ref()))
+        finalized.redact(route.redact.as_ref())
     }
 }
 
@@ -68,8 +68,10 @@ fn is_content_encoded(headers: &[(String, Vec<u8>)]) -> bool {
 }
 
 impl FinalRecording {
-    pub(super) fn redact(mut self, redact: Option<&RedactConfig>) -> Self {
-        let Some(config) = redact else { return self };
+    pub(super) fn redact(mut self, redact: Option<&RedactConfig>) -> anyhow::Result<Self> {
+        let Some(config) = redact else {
+            return Ok(self);
+        };
         let recording = &mut self.recording;
         recording.request_uri = redact_recording_request_uri(&recording.request_uri, redact);
         recording.request_headers =
@@ -79,14 +81,22 @@ impl FinalRecording {
         recording.response_trailers =
             redact_recording_headers(std::mem::take(&mut recording.response_trailers), redact);
         if !config.body_json.is_empty() {
-            recording.request_body = redact_recording_body_json(&recording.request_body, redact);
-            let body = redact_recording_body_json(&recording.response_body, redact);
+            recording.request_body = redact_recording_body_json(
+                &recording.request_headers,
+                &recording.request_body,
+                redact,
+            )?;
+            let body = redact_recording_body_json(
+                &recording.response_headers,
+                &recording.response_body,
+                redact,
+            )?;
             if recording.response_body != body {
                 recording.response_body = body;
                 self.chunks.clear();
             }
         }
-        self
+        Ok(self)
     }
 }
 

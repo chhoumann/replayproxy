@@ -174,7 +174,7 @@ Configurable sanitization of sensitive data **before** storing to the database:
 
 - **Headers**: Strip or replace specific request/response headers (e.g., `Authorization`, `X-Api-Key`).
 - **Query parameters**: Redact configured query-string keys (case-insensitive key matching) before URI persistence and full-URL logging.
-- **JSON body fields**: Redact specific fields using JSONPath expressions (e.g., `$.api_key`).
+- **JSON body fields**: Redact specific fields using JSONPath expressions (e.g., `$.api_key`). Do not record a body that is meant to be JSON, by its content type or its first character, but cannot be parsed. Record other non-JSON bodies unchanged.
 - Redacted values are replaced with a configurable placeholder (default: `"[REDACTED]"`).
 - Redaction rules are defined per route in the TOML config.
 

@@ -15,7 +15,7 @@ use hyper::{
     header,
 };
 use tokio::task::JoinHandle;
-use tokio_util::task::TaskTracker;
+use tokio_util::task::{TaskTracker, task_tracker::TaskTrackerToken};
 
 use super::{
     FinalRecording, ProxyBody, ProxyRoute, Recording, RedactConfig, ResponseChunk, Storage,
@@ -100,17 +100,42 @@ impl FinalRecording {
     }
 }
 
+/// The recording work that shutdown waits for.
+#[derive(Debug, Clone, Default)]
+pub(super) struct RecordingTasks {
+    responses: TaskTracker,
+    saves: TaskTracker,
+}
+
+impl RecordingTasks {
+    /// Shutdown waits a limited time for the token to be dropped.
+    pub fn start_response(&self) -> TaskTrackerToken {
+        self.responses.token()
+    }
+
+    /// A client may already have the last event of a response that the upstream is about to end, so
+    /// responses get the same time for that as when a client leaves. Started saves always finish.
+    pub async fn shutdown(&self) {
+        self.responses.close();
+        let _ = tokio::time::timeout(END_OF_STREAM_WAIT, self.responses.wait()).await;
+        self.saves.close();
+        self.saves.wait().await;
+    }
+}
+
 pub(super) struct Capture {
     pub draft: RecordingDraft,
     pub route: Arc<ProxyRoute>,
     pub storage: Storage,
+    /// Held until the recording is saved or dropped.
+    pub _in_progress: TaskTrackerToken,
 }
 
 impl Capture {
     /// Saves on a separate task, so a client that disconnects cannot cancel it. Await the handle
     /// before letting the client see the end of the response.
-    pub fn finish(self, tracker: &TaskTracker) -> JoinHandle<()> {
-        tracker.spawn(async move {
+    pub fn finish(self, tasks: &RecordingTasks) -> JoinHandle<()> {
+        tasks.saves.spawn(async move {
             if self.commit().await.is_err() {
                 // Script failures may include unredacted input.
                 tracing::warn!("failed to finalize or persist recording");
@@ -130,6 +155,8 @@ impl Capture {
 /// Python client allows 100 ms for the same marker. The rest leaves time to resend one lost packet,
 /// which takes Linux at least 200 ms plus a round trip.
 const END_OF_STREAM_WAIT: Duration = Duration::from_millis(500);
+
+const CLIENT_LEFT: &str = "not recording: the client left before the end of the response";
 
 /// Whether the upstream marks the end of the body. Otherwise the body ends when the connection
 /// closes, which looks the same when the upstream crashes. Check before removing hop-by-hop headers.
@@ -163,7 +190,7 @@ pub(super) struct RecordingTeeBody {
     held: VecDeque<Option<FrameResult>>,
     started_at: Instant,
     limit: usize,
-    tracker: TaskTracker,
+    tasks: RecordingTasks,
     /// Whether to wait for the end of the response if the client leaves first.
     may_outlive_client: bool,
 }
@@ -173,7 +200,7 @@ impl RecordingTeeBody {
         body: Incoming,
         capture: Capture,
         limit: usize,
-        tracker: &TaskTracker,
+        tasks: &RecordingTasks,
         has_end_marker: bool,
     ) -> ProxyBody {
         let recording = &capture.draft.recording;
@@ -187,7 +214,7 @@ impl RecordingTeeBody {
             held: VecDeque::new(),
             started_at: Instant::now(),
             limit,
-            tracker: tracker.clone(),
+            tasks: tasks.clone(),
             may_outlive_client: has_end_marker,
         };
         if complete_after_headers
@@ -232,6 +259,9 @@ impl RecordingTeeBody {
             }
         };
         let _ = tokio::time::timeout(END_OF_STREAM_WAIT, end).await;
+        if self.capture.take().is_some() {
+            tracing::warn!("{CLIENT_LEFT}");
+        }
     }
 
     fn observe(&mut self, frame: &Frame<Bytes>) {
@@ -297,7 +327,7 @@ impl Body for RecordingTeeBody {
                 self.saving = self
                     .capture
                     .take()
-                    .map(|capture| capture.finish(&self.tracker));
+                    .map(|capture| capture.finish(&self.tasks));
             } else if self.capture.is_some() && self.upstream_bytes_left() != Some(0) {
                 return Poll::Ready(self.held.pop_front().flatten());
             }
@@ -336,12 +366,14 @@ impl Drop for RecordingTeeBody {
                 held: VecDeque::new(),
                 started_at: self.started_at,
                 limit: self.limit,
-                tracker: self.tracker.clone(),
+                tasks: self.tasks.clone(),
                 may_outlive_client: false,
             };
             runtime.spawn(rest.finish_without_client());
+        } else if self.tasks.responses.is_closed() {
+            tracing::warn!("not recording: the proxy stopped before the end of the response");
         } else {
-            tracing::warn!("not recording: the client left before the end of the response");
+            tracing::warn!("{CLIENT_LEFT}");
         }
     }
 }
@@ -404,6 +436,7 @@ mod tests {
         let capture = Capture {
             storage: storage.clone(),
             route: Arc::new(super::super::unmatched_fallback_route(RouteMode::Record)),
+            _in_progress: RecordingTasks::default().start_response(),
             draft: RecordingDraft {
                 recording: Recording {
                     match_key: "key".to_owned(),
@@ -422,7 +455,8 @@ mod tests {
         };
         let body = response.into_body();
         let mut tee =
-            RecordingTeeBody::wrap(body, capture, usize::MAX, &TaskTracker::new(), true).await;
+            RecordingTeeBody::wrap(body, capture, usize::MAX, &RecordingTasks::default(), true)
+                .await;
 
         upstream.send("first").await.unwrap();
         let frame = tee.frame().await.unwrap().unwrap();

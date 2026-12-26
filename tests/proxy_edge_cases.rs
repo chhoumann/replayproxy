@@ -793,6 +793,38 @@ async fn client_leaving_midway_cancels_the_upstream_and_records_nothing() {
     assert!(stored.is_empty(), "a partial response was recorded");
 }
 
+/// Holds back the end of the response until shutdown has started.
+async fn shutdown_during_the_last_event(client_left: bool) {
+    let storage = tempfile::tempdir().unwrap();
+    let (gate, gate_rx) = tokio::sync::mpsc::channel(1);
+    let (upstream, _server) = spawn_raw_upstream(vec![FIRST_CHUNK, "0\r\n\r\n"], gate_rx).await;
+    let route = format!("[[routes]]\npath_prefix = \"/\"\nupstream = \"http://{upstream}\"\n");
+    let proxy = serve(&proxy_config(storage.path(), "record", &route)).await;
+    let client = read_first_chunk(proxy.listen_addr).await;
+    let _client = (!client_left).then_some(client);
+
+    let mut shutdown = std::pin::pin!(proxy.shutdown());
+    assert!(
+        timeout(Duration::from_millis(50), &mut shutdown)
+            .await
+            .is_err(),
+        "shutdown dropped a response that was about to end, client_left: {client_left}"
+    );
+    gate.send(()).await.unwrap();
+    shutdown.await;
+    assert_eq!(stored_response_bodies(storage.path()), [b"hello"]);
+}
+
+#[tokio::test]
+async fn shutdown_keeps_a_response_whose_client_left_at_the_last_event() {
+    shutdown_during_the_last_event(true).await;
+}
+
+#[tokio::test]
+async fn shutdown_keeps_a_response_whose_client_waits_after_the_last_event() {
+    shutdown_during_the_last_event(false).await;
+}
+
 #[tokio::test]
 async fn shutdown_does_not_wait_for_a_silent_upstream_after_the_client_left() {
     let response = abandon_response(FIRST_CHUNK, &["0\r\n\r\n"]).await;

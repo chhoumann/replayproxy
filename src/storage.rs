@@ -4,7 +4,7 @@ use std::{
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, PoisonError},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::Context as _;
@@ -43,6 +43,7 @@ struct ConnectionPoolInner {
     path: PathBuf,
     idle: Mutex<Vec<Connection>>,
     max_idle: usize,
+    last_saves: Mutex<()>,
 }
 
 impl ConnectionPool {
@@ -55,6 +56,7 @@ impl ConnectionPool {
                 path,
                 idle: Mutex::new(Vec::new()),
                 max_idle,
+                last_saves: Mutex::new(()),
             }),
         }
     }
@@ -374,15 +376,20 @@ impl Storage {
         recording: Recording,
         chunks: Vec<ResponseChunk>,
     ) -> anyhow::Result<i64> {
-        self.insert_final(FinalRecording::new(recording, chunks, None))
+        self.insert_final(FinalRecording::new(recording, chunks, None), None)
             .await
     }
 
-    pub(crate) async fn insert_final(&self, recording: FinalRecording) -> anyhow::Result<i64> {
+    /// Waits for other writers without a limit unless `stop_at` is set.
+    pub(crate) async fn insert_final(
+        &self,
+        recording: FinalRecording,
+        stop_at: Option<Instant>,
+    ) -> anyhow::Result<i64> {
         let connections = self.connections.clone();
         let retention = self.retention;
         tokio::task::spawn_blocking(move || {
-            insert_recording_blocking(&connections, recording, retention)
+            insert_recording_blocking(&connections, recording, retention, stop_at)
         })
         .await
         .context("join insert_recording task")?
@@ -1415,6 +1422,7 @@ fn insert_recording_blocking(
     connections: &ConnectionPool,
     finalized: FinalRecording,
     retention: StorageRetentionPolicy,
+    stop_at: Option<Instant>,
 ) -> anyhow::Result<i64> {
     let FinalRecording {
         recording,
@@ -1427,6 +1435,16 @@ fn insert_recording_blocking(
         "invalid response chunk boundaries"
     );
     let mut conn = connections.get()?;
+    // These saves take turns, so that only a lock of another process can use up the time.
+    let _turn = match stop_at {
+        Some(stop_at) => {
+            let turn = connections.inner.last_saves.lock();
+            conn.busy_timeout(stop_at.saturating_duration_since(Instant::now()))
+                .context("limit the wait for other writers")?;
+            Some(turn.unwrap_or_else(PoisonError::into_inner))
+        }
+        None => None,
+    };
     let match_key = &recording.match_key;
     let request_query_param_count =
         i64::try_from(matching::stored_query_norm_param_count(&request_query_norm))
@@ -3278,6 +3296,25 @@ max_age_hours = 1
                 .collect::<Vec<_>>(),
             vec!["/three", "/two"]
         );
+    }
+
+    /// Without time left, a save must still not fail because of another save of this process.
+    #[tokio::test]
+    async fn saves_after_the_stop_time_take_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let storage = Storage::open(dir.path().join("recordings.db")).unwrap();
+        let saves: Vec<_> = (0..100)
+            .map(|i| {
+                let storage = storage.clone();
+                let recording =
+                    super::FinalRecording::new(test_recording("/late", i), Vec::new(), None);
+                let stop_at = std::time::Instant::now();
+                tokio::spawn(async move { storage.insert_final(recording, Some(stop_at)).await })
+            })
+            .collect();
+        for save in saves {
+            save.await.unwrap().unwrap();
+        }
     }
 
     #[test]
